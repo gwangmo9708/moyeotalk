@@ -9,6 +9,7 @@ import { loadConfig } from './config.js';
 import { openDb } from './db.js';
 import { detectAll } from './detect.js';
 import { createHub } from './hub.js';
+import { openLogin, setupFor } from './setup.js';
 import { getAdapters } from './adapters/index.js';
 
 const config = loadConfig();
@@ -83,8 +84,13 @@ const db = openDb(config.db);
 const adapters = getAdapters({ fakeAgents: config.fakeAgents });
 const hub = createHub({ db, config, adapters, log });
 const token = randomBytes(24).toString('hex');
-const rescan = async () => { const found = await detectAll(adapters); hub.setAgents(found); return found; };
-const app = createApp({ hub, config, token, rescan, log });
+// Each AI carries its own "what to do next" guide, so the window can walk a newcomer through install and sign-in.
+const rescan = async () => {
+  const found = (await detectAll(adapters)).map((a) => ({ ...a, setup: setupFor(a) }));
+  hub.setAgents(found);
+  return found;
+};
+const app = createApp({ hub, config, token, rescan, openLogin, log });
 
 let closing = false;
 async function shutdown(reason) {

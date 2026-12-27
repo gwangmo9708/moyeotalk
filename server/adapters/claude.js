@@ -37,30 +37,54 @@ export function describeTool(name, input = {}) {
   return { kind: 'tool', title: `도구 사용: ${name}`, detail: clip(JSON.stringify(input, null, 2), 1500) };
 }
 
+/** Asks Claude Code itself whether someone is signed in. Only the yes/no is read; account details are not kept. */
+async function signedIn(file, exec) {
+  const read = (text) => { try { const { loggedIn } = JSON.parse(text); return typeof loggedIn === 'boolean' ? loggedIn : null; } catch { return null; } };
+  try {
+    return read((await exec(file, ['auth', 'status'], { timeout: 8000, windowsHide: true })).stdout);
+  } catch (e) {
+    return read(e?.stdout ?? ''); // a signed-out answer may arrive with a failing exit code
+  }
+}
+
 /** Find the installed Claude Code and whether someone is signed in. Never runs a .cmd shim through a shell. */
-export async function detectClaude(env = process.env) {
-  const home = os.homedir();
-  const loggedIn = fs.existsSync(path.join(home, '.claude', '.credentials.json')) || Boolean(env.ANTHROPIC_API_KEY) || null;
-  const found = { installed: false, version: null, path: null, loggedIn, note: 'Claude Code가 설치되어 있지 않습니다. https://claude.com/claude-code 에서 설치할 수 있습니다.' };
+export async function detectClaude(env = process.env, { home = os.homedir(), exec = run } = {}) {
+  const stored = fs.existsSync(path.join(home, '.claude', '.credentials.json')) || Boolean(env.ANTHROPIC_API_KEY) || null;
+  const missing = { installed: false, version: null, path: null, loggedIn: stored, note: 'Claude Code가 설치되어 있지 않습니다.' };
 
   const candidates = [path.join(home, '.local', 'bin', process.platform === 'win32' ? 'claude.exe' : 'claude')];
   for (const dir of (env.PATH || env.Path || '').split(path.delimiter).filter(Boolean)) {
     for (const file of process.platform === 'win32' ? ['claude.exe', 'claude.cmd'] : ['claude']) candidates.push(path.join(dir, file));
   }
-  for (const file of candidates) {
-    if (!fs.existsSync(file)) continue;
-    let version = null;
-    try {
-      if (file.endsWith('.cmd')) {
-        // npm shim: the real package sits next to it.
-        version = JSON.parse(fs.readFileSync(path.join(path.dirname(file), 'node_modules', '@anthropic-ai', 'claude-code', 'package.json'), 'utf8')).version;
-      } else {
-        version = (await run(file, ['--version'], { timeout: 8000, windowsHide: true })).stdout.trim().split(/\s+/)[0];
-      }
-    } catch { /* installed, version unknown */ }
-    return { installed: true, version, path: file, loggedIn, note: loggedIn ? '' : '로그인 상태를 확인하지 못했습니다. 터미널에서 claude 를 한 번 실행해 로그인해 주세요.' };
+  // Places an installer may have just used. This program's own PATH dates from when it started, so it cannot be relied on
+  // to show something installed a minute ago.
+  if (process.platform === 'win32') {
+    if (env.LOCALAPPDATA) candidates.push(path.join(env.LOCALAPPDATA, 'Microsoft', 'WinGet', 'Links', 'claude.exe'));
+    if (env.APPDATA) candidates.push(path.join(env.APPDATA, 'npm', 'claude.cmd'));
   }
-  return found;
+  for (const found of candidates) {
+    if (!fs.existsSync(found)) continue;
+    let file = found;
+    let version = null;
+    let loggedIn = stored;
+    if (found.endsWith('.cmd')) {
+      // An npm shim is a batch file pointing into the package beside it. It can outlive that package, and what it
+      // points to has changed over time: newer packages ship a program (bin\claude.exe), older ones a script (cli.js).
+      const pkg = path.join(path.dirname(found), 'node_modules', '@anthropic-ai', 'claude-code');
+      const program = path.join(pkg, 'bin', 'claude.exe');
+      if (fs.existsSync(program)) file = program;
+      else if (!fs.existsSync(path.join(pkg, 'cli.js'))) continue;
+      try { version = JSON.parse(fs.readFileSync(path.join(pkg, 'package.json'), 'utf8')).version ?? null; } catch { /* version unknown */ }
+    }
+    if (!file.endsWith('.cmd')) {
+      try { version ??= (await exec(file, ['--version'], { timeout: 8000, windowsHide: true })).stdout.trim().split(/\s+/)[0]; } catch { /* installed, version unknown */ }
+      // An API key in the environment works without signing in, so only ask when there is none.
+      if (!env.ANTHROPIC_API_KEY) loggedIn = (await signedIn(file, exec)) ?? stored;
+    }
+    const note = loggedIn ? '' : loggedIn === false ? '로그인이 필요합니다.' : '로그인 상태를 확인하지 못했습니다.';
+    return { installed: true, version, path: file, loggedIn, note };
+  }
+  return missing;
 }
 
 class ClaudeSession {

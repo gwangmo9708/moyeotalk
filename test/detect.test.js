@@ -16,6 +16,38 @@ test('공백이 있는 PATH, 설치 폴더, npm 네이티브 패키지를 셸 �
   assert.equal(findExecutable('codex', { env:{ PATH:'.' }, exists:()=>true }), null);
 });
 
+test('같은 프로세스에서 PATH에 없는 Codex 기본 설치와 CODEX_INSTALL_DIR를 다시 찾는다', () => {
+  const base = path.resolve('가상 사용자');
+  const env = {PATH:'', LOCALAPPDATA:base, CODEX_INSTALL_DIR:path.join(base,'custom')};
+  const files = new Set();
+  const locate = () => findExecutable('codex', {env,platform:'win32',exists:f=>files.has(f)});
+  assert.equal(locate(),null);
+  const normal = path.join(base,'Programs/OpenAI/Codex/bin/codex.exe');
+  files.add(normal);
+  assert.equal(locate(),normal);
+  files.clear();
+  const custom = path.join(env.CODEX_INSTALL_DIR,'codex.exe');
+  files.add(custom);
+  assert.equal(locate(),custom);
+});
+
+test('재탐지 때 Windows에 등록된 새 경로를 반영하고 실제 실행에도 같은 경로를 쓴다', async () => {
+  const original = process.env.PATH;
+  const dir = path.resolve('가상 설치 경로');
+  const file = path.join(dir,'codex.exe');
+  const locate = () => findExecutable('codex',{platform:'win32',exists:f=>f===file});
+  const adapter = {id:'codex',detect:async()=>({installed:!!locate(),path:locate()})};
+  let registered = '';
+  const scan = async () => (await detectAll([adapter],{readPath:async()=>registered}))[0];
+  assert.equal((await scan()).installed,false);
+  registered = '.;\\\\host\\share;"'+dir+'"';
+  assert.equal((await scan()).path,file);
+  assert.equal(locate(),file);
+  assert.equal(process.env.PATH,original);
+  registered = '';
+  assert.equal((await scan()).installed,false);
+});
+
 test('VS Code의 설치 안내용 shim보다 실제 Copilot을 우선하고 배치 실행을 차단한다', () => {
   const shim = path.resolve('VS Code','copilot-shim');
   const real = path.resolve('cli','copilot.exe');

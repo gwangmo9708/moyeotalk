@@ -2,6 +2,23 @@ import { execFile } from 'node:child_process';
 import { accessSync, constants, readdirSync, statSync } from 'node:fs';
 import { delimiter, dirname, isAbsolute, join } from 'node:path';
 
+// Keep the last scan's search paths for session creation without changing what children inherit.
+let registeredPath = '';
+
+async function readRegisteredPath() {
+  if (process.platform !== 'win32') return '';
+  const powershell = join(process.env.SystemRoot || 'C:\\Windows','System32','WindowsPowerShell','v1.0','powershell.exe');
+  const script = [
+    '[Console]::OutputEncoding = [Text.Encoding]::UTF8',
+    "[Console]::Write([Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [Environment]::GetEnvironmentVariable('Path','User'))",
+  ].join('; ');
+  return new Promise(resolve => {
+    execFile(powershell,['-NoProfile','-NonInteractive','-Command',script],
+      {windowsHide:true,shell:false,timeout:3000,encoding:'utf8'},
+      (error, stdout) => resolve(error ? '' : stdout)).stdin?.end();
+  });
+}
+
 function executable(file) {
   try {
     accessSync(file, constants.X_OK);
@@ -15,18 +32,29 @@ export function findExecutable(name, {
 } = {}) {
   if (!/^[\w.-]+$/.test(name)) return null;
   const windows = platform === 'win32';
-  const dirs = new Set((env.PATH ?? env.Path ?? '').split(windows ? ';' : delimiter)
-    .map(d => d.trim().replace(/^"(.*)"$/, '$1')).filter(d => isAbsolute(d) && !d.startsWith('\\\\')));
-  const add = (base, ...parts) => { if (base && isAbsolute(base)) dirs.add(join(base, ...parts)); };
+  const dirs = new Set();
+  const add = (base, ...parts) => {
+    if (!base || !isAbsolute(base) || /^[\\/]{2}/.test(base)) return;
+    if (windows && process.platform === 'win32' && !/^[a-z]:[\\/]/i.test(base)) return;
+    dirs.add(join(base,...parts));
+  };
+  const addPath = value => {
+    for (const dir of value.split(windows ? ';' : delimiter)) add(dir.trim().replace(/^"(.*)"$/, '$1'));
+  };
+  addPath(env.PATH ?? env.Path ?? '');
   add(env.USERPROFILE || env.HOME, '.local', 'bin');
   if (windows) {
     add(env.APPDATA, 'npm');
-    add(env.LOCALAPPDATA, 'Programs', 'OpenAI', 'Codex', 'bin');
+    if (name === 'codex') {
+      add(env.CODEX_INSTALL_DIR);
+      add(env.LOCALAPPDATA, 'Programs', 'OpenAI', 'Codex', 'bin');
+    }
     add(env.LOCALAPPDATA, 'Microsoft', 'WinGet', 'Links');
     add(env.LOCALAPPDATA, 'Programs', name, 'bin');
     add(env.USERPROFILE, '.bun', 'bin');
     add(env.USERPROFILE, 'scoop', 'shims');
     add(env.ProgramFiles, name);
+    if (env === process.env) addPath(registeredPath);
   }
   let copilotShim;
   for (const dir of dirs) {
@@ -133,7 +161,11 @@ export async function detectProgram(name, file=findExecutable(name)) {
   return {installed:true, path:file, version, loggedIn, note};
 }
 
-export async function detectAll(adapters) {
+export async function detectAll(adapters, {readPath = readRegisteredPath} = {}) {
+  if (adapters.some(a => ['codex','copilot','gemini'].includes(a.id))) {
+    try { registeredPath = await readPath(); }
+    catch { registeredPath = ''; } // Standard locations still work if PowerShell is unavailable.
+  }
   return Promise.all(adapters.map(async adapter=>{
     const {id,name,kind,capabilities} = adapter;
     const base = {installed:false, version:null, path:null, loggedIn:null, note:''};

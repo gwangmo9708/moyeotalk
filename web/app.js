@@ -42,6 +42,9 @@ const MODES = {
   ask: ['물어보고 실행', '파일을 고치거나 명령을 실행하기 전에, 이 방에서 내 승인을 받습니다. 작업 폴더를 읽는 일은 바로 합니다.'],
   auto: ['알아서 실행', '작업 폴더 안에서는 승인 없이 파일을 고치고, AI에 따라 명령도 실행합니다. 폴더 밖의 일은 승인을 받습니다.'],
 };
+/** Where an AI stands on the way to being usable: 'install', then 'login', then 'ready'. */
+const stepOf = (a) => a.setup?.step ?? (a.installed ? 'ready' : 'install');
+const isReady = (a) => stepOf(a) === 'ready';
 /** One line under an AI's name: whether it can be invited, and what the user should know first. */
 function agentNote(a) {
   if (!a.installed) return '이 PC에 설치되어 있지 않습니다';
@@ -96,6 +99,8 @@ const state = {
   messages: [], // of the current room, oldest first
   hasMore: false,
   drawer: false,
+  setup: null, // the "get your AIs ready" screen: null = show it only while no AI is ready, true = shown, false = put away
+  moreAi: false, // whether the optional AIs are unfolded on that screen
 };
 const agentOf = (id) => state.agents.find((a) => a.id === id);
 const agentName = (id) => (id === 'user' ? '나' : agentOf(id)?.name ?? id);
@@ -128,8 +133,9 @@ function renderRooms() {
           h('span', { class: 'room-bottom' }, preview, r.unread > 0 && r.id !== state.current && h('span', { class: 'badge' }, r.unread > 99 ? '99+' : r.unread))));
     }));
   }
-  const ready = state.agents.filter((a) => a.installed);
-  fill($('#agent-summary'), ...ready.slice(0, 5).map((a) => avatar(a.id, { size: 'small' })), h('span', {}, ready.length ? `AI ${ready.length}개 연결됨` : '연결된 AI 없음'));
+  const ready = state.agents.filter(isReady);
+  fill($('#agent-summary'), ...ready.slice(0, 5).map((a) => avatar(a.id, { size: 'small' })), h('span', {}, ready.length ? `AI ${ready.length}개 준비됨` : '준비된 AI 없음'));
+  $('#setup-open').dataset.attention = String(state.agents.some((a) => !a.setup?.optional && !isReady(a)));
   const unread = state.rooms.reduce((n, r) => n + (r.id === state.current ? 0 : r.unread), 0);
   document.title = unread ? `(${unread}) 모여톡` : '모여톡';
 }
@@ -138,16 +144,24 @@ function renderRooms() {
 function renderMain() {
   const r = room();
   const main = $('#main');
-  $('#app').dataset.view = r ? 'chat' : 'list';
+  if (r) state.setup = false;
+  else if (state.setup === null && state.agents.length && !state.agents.some(isReady)) state.setup = true; // first run: lead with the guide
+  $('#app').dataset.view = r || state.setup ? 'chat' : 'list';
+  if (!r && state.setup) {
+    renderSetup(main);
+    renderDrawer();
+    return;
+  }
   if (!r) {
-    const ready = state.agents.filter((a) => a.installed);
+    const ready = state.agents.filter(isReady);
     fill(main, h('div', { class: 'welcome' }, h('div', { class: 'welcome-box' },
       h('div', { class: 'table-scene', dataset: { n: String(Math.min((ready.length ? ready : state.agents).length, 3)) } }, (ready.length ? ready : state.agents).slice(0, 3).map((a) => avatar(a.id)), h('span', { class: 'avatar seat-you' }, '나')),
       h('h2', {}, ready.length ? 'AI들을 한자리에 모아 보세요' : '이 PC에서 AI 프로그램을 찾지 못했습니다'),
       h('p', {}, ready.length
         ? `${josa(ready.map((a) => a.name).join(', '), '을', '를')} 초대할 수 있습니다. 방을 만들어 일을 맡기고, 승인도 그 방에서 처리하세요.`
-        : 'Claude Code나 Codex를 설치하고 로그인한 뒤, 왼쪽 아래의 "AI 다시 찾기"를 눌러 주세요.'),
-      ready.length ? h('button', { class: 'btn btn-primary', type: 'button', onclick: openNewRoom }, '새 대화방 만들기') : null)));
+        : '모여톡은 이 PC에 설치된 AI 프로그램과 대화합니다. 무엇을 설치하고 어떻게 로그인하는지 차례대로 알려 드립니다.'),
+      ready.length ? h('button', { class: 'btn btn-primary', type: 'button', onclick: openNewRoom }, '새 대화방 만들기')
+        : h('button', { class: 'btn btn-primary', type: 'button', onclick: openSetup }, 'AI 준비하기'))));
     renderDrawer();
     return;
   }
@@ -169,6 +183,107 @@ function renderMain() {
   input.value = drafts.get(r.id) ?? '';
   if (input.value) onInput({ target: input });
   input.focus();
+}
+
+// ---------- getting the AIs ready ----------
+const STEPS = [['install', '설치'], ['login', '로그인'], ['ready', '준비 완료']];
+const STEP_PILL = { install: '설치가 필요합니다', login: '로그인이 필요합니다', ready: '준비 완료' };
+function openSetup() {
+  state.current = null;
+  state.drawer = false;
+  state.setup = true;
+  renderRooms();
+  renderMain();
+  recheck({ quiet: true });
+}
+let checking = false;
+let checkedAt = 0;
+/** Looks again for installed AIs. Says so when one has just become ready, which is the moment the person is waiting for. */
+async function recheck({ quiet = false } = {}) {
+  if (checking) return;
+  checking = true;
+  checkedAt = Date.now();
+  if (!state.current && state.setup) renderMain(); // show "checking" on the button right away
+  const before = new Set(state.agents.filter(isReady).map((a) => a.id));
+  try {
+    const { agents } = await api('POST', '/api/agents/rescan');
+    state.agents = agents;
+    const fresh = agents.filter((a) => isReady(a) && !before.has(a.id));
+    if (fresh.length) toast(`${josa(fresh.map((a) => a.name).join(', '), '이', '가')} 준비됐습니다`);
+    else if (!quiet) toast(agents.some(isReady) ? '달라진 것이 없습니다' : '아직 준비된 AI가 없습니다');
+  } catch (e) {
+    if (!quiet) toast(e.message, 'error');
+  } finally {
+    checking = false;
+    renderRooms();
+    if (!state.current) renderMain();
+  }
+}
+function setupCard(a) {
+  const step = stepOf(a);
+  const guide = a.setup;
+  const at = STEPS.findIndex(([key]) => key === step);
+  const list = (lines) => (lines?.length ? h('ol', { class: 'guide' }, lines.map((line) => h('li', {}, line))) : null);
+  const signIn = (kind) => h('button', { class: `btn ${kind}`, type: 'button', onclick: guard(async () => { await api('POST', `/api/agents/${a.id}/login`); toast('로그인 창을 열었습니다. 로그인을 마치고 돌아와 주세요'); }) }, '로그인 창 열기');
+  let body;
+  if (step === 'install' && guide) {
+    body = [
+      list(guide.install.steps),
+      h('div', { class: 'row' },
+        h('button', { class: 'btn btn-primary', type: 'button', onclick: guard(async () => { await api('POST', `/api/agents/${a.id}/install-page`); toast('브라우저에서 설치 페이지를 열었습니다'); }) }, guide.install.label || '공식 설치 페이지 열기'),
+        h('span', { class: 'site' }, new URL(guide.install.url).hostname)),
+      guide.account && h('p', { class: 'setup-note' }, guide.account),
+    ];
+  } else if (step === 'login' && guide) {
+    body = [
+      list(guide.login.steps),
+      guide.login.canOpen && h('div', { class: 'row' }, signIn('btn-primary')),
+      guide.account && h('p', { class: 'setup-note' }, guide.account),
+    ];
+  } else {
+    const facts = [a.version && `버전 ${a.version}`, step === 'ready' ? '대화방에 초대할 수 있습니다' : a.note].filter(Boolean).join(' · ');
+    body = [
+      h('p', { class: 'setup-note' }, facts),
+      guide?.loginUnknown && h('p', { class: 'setup-note' }, '로그인되어 있는지는 확인하지 못했습니다. 초대했는데 답이 오지 않으면 로그인이 필요한 것일 수 있습니다.'),
+      guide?.loginUnknown && guide.login.canOpen && h('div', { class: 'row' }, signIn('btn-line btn-small')),
+      a.capabilities && !a.capabilities.approvals && a.kind !== 'fake' && h('p', { class: 'setup-note' }, '이 AI는 승인 카드 없이 자체 설정대로 동작합니다.'),
+    ];
+  }
+  return h('section', { class: 'setup-card', style: `--c:${look(a.id)[0]}`, dataset: { step } },
+    h('div', { class: 'setup-top' },
+      h('span', { class: `avatar ${step === 'ready' ? '' : 'off'}`, style: `--c:${look(a.id)[0]}` }, look(a.id)[1]),
+      h('h3', {}, a.name),
+      h('span', { class: 'pill' }, STEP_PILL[step])),
+    h('ol', { class: 'steps', 'aria-label': `${a.name} 준비 단계` }, STEPS.map(([key, label], i) =>
+      h('li', { class: step === 'ready' || i < at ? 'done' : i === at ? 'now' : '', 'aria-current': i === at && step !== 'ready' ? 'step' : null }, label))),
+    h('div', { class: 'setup-body' }, body));
+}
+function renderSetup(main) {
+  const top = main.querySelector('.setup')?.scrollTop ?? 0;
+  const anyReady = state.agents.some(isReady);
+  // The AIs people usually start with come first; the rest stay folded unless one of them is already here.
+  const lead = state.agents.filter((a) => !a.setup?.optional || a.installed);
+  const more = state.agents.filter((a) => a.setup?.optional && !a.installed);
+  const waiting = state.agents.some((a) => !a.setup?.optional && !isReady(a));
+  const view = h('div', { class: 'setup' }, h('div', { class: 'setup-inner' },
+    h('header', { class: 'setup-head' },
+      h('button', { class: 'icon-btn back', type: 'button', 'aria-label': '대화방 목록', onclick: () => { state.setup = false; renderRooms(); renderMain(); } }, icon('back')),
+      h('div', {},
+        h('h2', {}, anyReady ? 'AI 준비 상태' : '먼저 AI를 준비해 주세요'),
+        h('p', {}, anyReady
+          ? '준비된 AI는 바로 대화방에 초대할 수 있습니다. 다른 AI를 더 쓰려면 아래 안내를 따라 주세요.'
+          : '모여톡은 이 PC에 설치된 AI 프로그램과 대화합니다. 아래에서 하나만 준비해도 시작할 수 있습니다.'))),
+    lead.map(setupCard),
+    more.length ? h('details', { class: 'more-ai', open: state.moreAi, ontoggle: (e) => { state.moreAi = e.target.open; } },
+      h('summary', {}, `다른 AI도 초대할 수 있습니다 (${more.map((a) => a.name).join(', ')})`),
+      more.map(setupCard)) : null,
+    h('footer', { class: 'setup-foot' },
+      h('div', { class: 'row' },
+        anyReady && h('button', { class: 'btn btn-primary', type: 'button', onclick: openNewRoom }, state.rooms.length ? '새 대화방 만들기' : '첫 대화방 만들기'),
+        h('button', { class: `btn ${anyReady ? 'btn-line' : 'btn-primary'}`, type: 'button', disabled: checking, onclick: () => recheck() }, checking ? '확인하는 중…' : '다시 확인')),
+      waiting && h('p', { class: 'setup-note' }, '설치나 로그인을 마치고 이 창으로 돌아오면 자동으로 다시 확인합니다. 그래도 바뀌지 않으면 모여톡을 닫았다가 다시 실행해 주세요.'))));
+  fill(main, view);
+  view.scrollTop = top;
 }
 
 function renderHead() {
@@ -510,9 +625,9 @@ function renderDrawer() {
         h('button', { class: 'btn btn-quiet btn-small', type: 'button', onclick: guard(() => api('DELETE', `/api/rooms/${r.id}/members/${id}`)) }, '내보내기')))),
     others.length ? h('div', { class: 'section' },
       h('h4', {}, '초대할 수 있는 AI'),
-      others.map((a) => h('div', { class: 'person' }, h('span', { class: `avatar ${a.installed ? '' : 'off'}`, style: `--c:${look(a.id)[0]}` }, look(a.id)[1]),
+      others.map((a) => h('div', { class: 'person' }, h('span', { class: `avatar ${isReady(a) ? '' : 'off'}`, style: `--c:${look(a.id)[0]}` }, look(a.id)[1]),
         h('div', { class: 'person-text' }, h('div', { class: 'person-name' }, a.name), h('div', { class: 'person-note' }, agentNote(a))),
-        a.installed ? h('button', { class: 'btn btn-line btn-small', type: 'button', onclick: guard(() => api('POST', `/api/rooms/${r.id}/members`, { agentId: a.id })) }, '초대') : null))) : null,
+        isReady(a) ? h('button', { class: 'btn btn-line btn-small', type: 'button', onclick: guard(() => api('POST', `/api/rooms/${r.id}/members`, { agentId: a.id })) }, '초대') : h('button', { class: 'btn btn-quiet btn-small', type: 'button', onclick: openSetup }, a.installed ? '로그인 안내' : '설치 안내')))) : null,
     h('div', { class: 'section' },
       h('h4', {}, '대화방 이름'), nameInput),
     h('div', { class: 'section' },
@@ -575,11 +690,11 @@ function openNewRoom() {
     h('div', { class: 'modal-head' }, h('h3', {}, '새 대화방'), h('p', {}, '함께 일할 AI를 고르세요. 멤버는 나중에 초대하거나 내보낼 수 있습니다.')),
     h('div', { class: 'modal-body' },
       h('div', { class: 'field' }, h('span', {}, '초대할 AI'),
-        h('div', { class: 'pick-grid' }, state.agents.map((a) => h('label', { class: `pick ${a.installed ? '' : 'off'}` },
-          h('input', { type: 'checkbox', name: 'member', value: a.id, disabled: !a.installed, checked: a.installed && a.kind !== 'cli' && a.kind !== 'fake' }),
-          h('span', { class: `avatar ${a.installed ? '' : 'off'}`, style: `--c:${look(a.id)[0]}` }, look(a.id)[1]),
+        h('div', { class: 'pick-grid' }, state.agents.map((a) => h('label', { class: `pick ${isReady(a) ? '' : 'off'}` },
+          h('input', { type: 'checkbox', name: 'member', value: a.id, disabled: !isReady(a), checked: isReady(a) && a.kind !== 'cli' && a.kind !== 'fake' }),
+          h('span', { class: `avatar ${isReady(a) ? '' : 'off'}`, style: `--c:${look(a.id)[0]}` }, look(a.id)[1]),
           h('span', { style: 'min-width:0' }, h('div', { class: 'person-name' }, a.name), h('div', { class: 'person-note' }, agentNote(a))),
-          a.installed ? h('span', { class: 'check' }) : null)))),
+          isReady(a) ? h('span', { class: 'check' }) : h('button', { class: 'btn btn-line btn-small', style: 'margin-left:auto', type: 'button', onclick: () => { close(); openSetup(); } }, a.installed ? '로그인 안내' : '설치 안내'))))),
       h('label', { class: 'field' }, h('span', {}, '대화방 이름'), name),
       h('div', { class: 'field' }, h('span', {}, '작업 폴더'), folderText,
         h('div', { class: 'row' }, h('button', { class: 'btn btn-line btn-small', type: 'button', onclick: guard(async () => { const { path } = await api('POST', '/api/pick-folder'); if (path) { cwd = path; folderText.textContent = path; folderText.style.cssText = ''; } }) }, '기존 폴더 고르기'))),
@@ -647,11 +762,12 @@ function connect() {
 
 // ---------- start ----------
 $('#new-room').addEventListener('click', openNewRoom);
-$('#rescan').addEventListener('click', guard(async (e) => {
-  e.target.disabled = true;
-  try { const { agents } = await api('POST', '/api/agents/rescan'); toast(`AI ${agents.filter((a) => a.installed).length}개를 찾았습니다`); } finally { e.target.disabled = false; }
-}));
+$('#setup-open').addEventListener('click', openSetup);
 document.addEventListener('visibilitychange', () => { if (!document.hidden) markRead(); });
+// Coming back from the browser or a sign-in window is the cue to look again; nobody should have to restart for it.
+window.addEventListener('focus', () => {
+  if (!state.current && state.setup && Date.now() - checkedAt > 4000 && state.agents.some((a) => !isReady(a))) recheck({ quiet: true });
+});
 
 try {
   await loadState();

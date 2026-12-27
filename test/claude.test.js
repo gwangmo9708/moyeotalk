@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createClaudeAdapter, describeTool } from '../server/adapters/claude.js';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { createClaudeAdapter, describeTool, detectClaude } from '../server/adapters/claude.js';
 import { isAdapterEvent } from '../server/adapters/contract.js';
 
 /**
@@ -138,4 +141,57 @@ test('describeTool puts tool calls in the user\'s words', () => {
   assert.equal(describeTool('Write', { file_path: 'C:\\work\\메모.md', content: '# 메모' }).title, '파일 쓰기: 메모.md');
   assert.match(describeTool('Edit', { file_path: 'C:\\work\\a.js', old_string: 'a', new_string: 'b' }).detail, /- a\n\+ b/);
   assert.equal(describeTool('SomethingNew', { x: 1 }).title, '도구 사용: SomethingNew');
+});
+
+test('detection asks Claude Code whether someone is signed in, and keeps only the yes or no', { skip: process.platform !== 'win32' }, async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'moyeotalk-claude-'));
+  const bin = path.join(home, '.local', 'bin');
+  const env = { PATH: '' };
+  const answers = (status) => async (file, args) => {
+    if (args[0] === '--version') return { stdout: '9.9.9 (Claude Code)\n' };
+    if (status instanceof Error) throw status;
+    return { stdout: status };
+  };
+  try {
+    assert.deepEqual(await detectClaude(env, { home, exec: answers('{}') }), { installed: false, version: null, path: null, loggedIn: null, note: 'Claude Code가 설치되어 있지 않습니다.' });
+
+    fs.mkdirSync(bin, { recursive: true });
+    fs.writeFileSync(path.join(bin, 'claude.exe'), '');
+    const signedIn = await detectClaude(env, { home, exec: answers(JSON.stringify({ loggedIn: true, email: 'someone@example.com' })) });
+    assert.deepEqual(signedIn, { installed: true, version: '9.9.9', path: path.join(bin, 'claude.exe'), loggedIn: true, note: '' }, 'no account detail leaves the adapter');
+
+    const failing = Object.assign(new Error('exit 1'), { stdout: JSON.stringify({ loggedIn: false }) });
+    const signedOut = await detectClaude(env, { home, exec: answers(failing) });
+    assert.equal(signedOut.loggedIn, false, 'a signed-out answer is read even when the command exits with an error');
+    assert.match(signedOut.note, /로그인이 필요/);
+
+    const old = await detectClaude(env, { home, exec: answers(new Error('unknown command auth')) });
+    assert.equal(old.loggedIn, null, 'an old Claude Code that cannot answer leaves it unknown');
+    assert.equal((await detectClaude({ PATH: '', ANTHROPIC_API_KEY: 'x' }, { home, exec: answers(failing) })).loggedIn, true, 'an API key needs no sign-in');
+
+    // An npm shim whose package was removed is not an installation.
+    fs.rmSync(path.join(bin, 'claude.exe'));
+    const npm = path.join(home, 'npm');
+    fs.mkdirSync(npm);
+    fs.writeFileSync(path.join(npm, 'claude.cmd'), '');
+    assert.equal((await detectClaude({ PATH: npm }, { home, exec: answers('{}') })).installed, false, 'a leftover shim');
+    const pkg = path.join(npm, 'node_modules', '@anthropic-ai', 'claude-code');
+    fs.mkdirSync(pkg, { recursive: true });
+    fs.writeFileSync(path.join(pkg, 'cli.js'), '');
+    fs.writeFileSync(path.join(pkg, 'package.json'), JSON.stringify({ version: '1.2.3' }));
+    const shim = await detectClaude({ PATH: npm }, { home, exec: answers('{}') });
+    assert.equal(shim.installed, true);
+    assert.equal(shim.version, '1.2.3');
+    assert.equal(shim.path, path.join(npm, 'claude.cmd'), 'an old script package is reached through its shim');
+
+    // Newer npm packages ship a program instead of cli.js; that program is what gets asked and launched.
+    fs.rmSync(path.join(pkg, 'cli.js'));
+    assert.equal((await detectClaude({ PATH: npm }, { home, exec: answers('{}') })).installed, false, 'a package with nothing to run');
+    fs.mkdirSync(path.join(pkg, 'bin'));
+    fs.writeFileSync(path.join(pkg, 'bin', 'claude.exe'), '');
+    const native = await detectClaude({ PATH: npm }, { home, exec: answers(JSON.stringify({ loggedIn: false })) });
+    assert.deepEqual([native.installed, native.version, native.path, native.loggedIn], [true, '1.2.3', path.join(pkg, 'bin', 'claude.exe'), false]);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
 });

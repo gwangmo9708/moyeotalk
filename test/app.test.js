@@ -18,12 +18,12 @@ const echo = {
   }),
 };
 
-async function start() {
+async function start({ agents = [{ id: 'echo', name: 'Echo', installed: true }], browse, openLogin } = {}) {
   const rooms = fs.mkdtempSync(path.join(os.tmpdir(), 'moyeotalk-app-'));
   const db = openDb(':memory:');
   const hub = createHub({ db, config: { rooms, maxAutoTurns: 8 }, adapters: [echo] });
-  hub.setAgents([{ id: 'echo', name: 'Echo', installed: true }]);
-  const app = createApp({ hub, config: { dataDir: rooms, maxAutoTurns: 8 }, token: TOKEN, rescan: async () => hub.agents(), choose: async () => null });
+  hub.setAgents(agents);
+  const app = createApp({ hub, config: { dataDir: rooms, maxAutoTurns: 8 }, token: TOKEN, rescan: async () => hub.agents(), choose: async () => null, browse, openLogin });
   await new Promise((resolve) => app.server.listen(0, '127.0.0.1', resolve));
   const { port } = app.server.address();
   /** One HTTP request with full control over the headers (fetch cannot set Host). */
@@ -91,5 +91,51 @@ test('rooms, messages and friendly errors over the API', async () => {
   assert.equal((await s.call('PATCH', `/api/rooms/${room.id}`, { body: { permissionMode: 'everything' } })).status, 400);
   assert.equal((await s.call('DELETE', `/api/rooms/${room.id}`)).status, 200);
   assert.deepEqual((await s.call('GET', '/api/state')).json.rooms, []);
+  await s.stop();
+});
+
+test('setup help: the page names an AI, the server decides which address or sign-in window to open', async () => {
+  const opened = [];
+  const signIns = [];
+  const guide = (step, canOpen) => ({ step, install: { url: `https://example.com/${step}`, label: '설치 페이지 열기', steps: [] }, login: { steps: [], canOpen } });
+  const s = await start({
+    agents: [
+      { id: 'missing', name: 'Missing', installed: false, setup: guide('install', true) },
+      { id: 'signedout', name: 'SignedOut', installed: true, setup: guide('login', true) },
+      { id: 'manual', name: 'Manual', installed: true, setup: guide('login', false) },
+      { id: 'plain', name: 'Plain', installed: true },
+    ],
+    browse: (url) => opened.push(url),
+    openLogin: async (agent) => { signIns.push(agent.id); },
+  });
+  assert.equal((await s.call('POST', '/api/agents/missing/install-page', { auth: false })).status, 401);
+  assert.equal((await s.call('POST', '/api/agents/missing/install-page', { body: { url: 'https://evil.example/' } })).status, 200);
+  assert.deepEqual(opened, ['https://example.com/install'], 'an address sent by the page is ignored');
+  assert.equal((await s.call('POST', '/api/agents/nobody/install-page')).status, 404);
+  assert.equal((await s.call('POST', '/api/agents/plain/install-page')).status, 404, 'an AI without a guide has nothing to open');
+
+  assert.equal((await s.call('POST', '/api/agents/signedout/login')).status, 200);
+  assert.deepEqual(signIns, ['signedout']);
+  const notYet = await s.call('POST', '/api/agents/missing/login');
+  assert.equal(notYet.status, 400, 'nothing to sign in to before it is installed');
+  assert.match(notYet.json.error, /로그인 창/);
+  assert.equal((await s.call('POST', '/api/agents/manual/login')).status, 400);
+  assert.deepEqual(signIns, ['signedout']);
+  await s.stop();
+});
+
+test('setup help that fails says why, in words the person can act on', async () => {
+  const guide = { step: 'login', install: { url: 'https://example.com/install', label: '', steps: [] }, login: { steps: [], canOpen: true } };
+  const s = await start({
+    agents: [{ id: 'broken', name: 'Broken', installed: true, setup: guide }],
+    browse: async () => { throw new Error('spawn rundll32.exe ENOENT'); },
+    openLogin: async () => { throw new Error('로그인 프로그램을 찾지 못했습니다.', { cause: new Error('ENOENT') }); },
+  });
+  const page = await s.call('POST', '/api/agents/broken/install-page');
+  assert.equal(page.status, 400);
+  assert.match(page.json.error, /브라우저를 열지 못했습니다.*https:\/\/example\.com\/install/);
+  const login = await s.call('POST', '/api/agents/broken/login');
+  assert.equal(login.status, 400);
+  assert.equal(login.json.error, '로그인 프로그램을 찾지 못했습니다.');
   await s.stop();
 });

@@ -32,7 +32,17 @@ export function pickFolder() {
   });
 }
 
-export function createApp({ hub, config, token, rescan, choose = pickFolder, log = () => {} }) {
+/** Shows a web page in the person's own browser. Only ever called with an address from our own setup guide. */
+export function openInBrowser(url) {
+  return new Promise((resolve, reject) => {
+    if (process.platform !== 'win32' || !/^https:\/\/[\w.-]+\//.test(url)) return reject(new Error('not an address this program opens'));
+    const child = spawn('rundll32.exe', ['url.dll,FileProtocolHandler', url], { detached: true, stdio: 'ignore' });
+    child.once('error', reject);
+    child.once('spawn', () => { child.unref(); resolve(); });
+  });
+}
+
+export function createApp({ hub, config, token, rescan, choose = pickFolder, browse = openInBrowser, openLogin = async () => {}, log = () => {} }) {
   const clients = new Set();
   let lastClientAt = Date.now();
 
@@ -84,9 +94,34 @@ export function createApp({ hub, config, token, rescan, choose = pickFolder, log
     });
   }
 
+  /** The AI a setup request is about. Its guide comes from the server's own list, never from the page. */
+  const agentFor = (id) => {
+    const agent = hub.agents().find((a) => a.id === id);
+    if (!agent?.setup) throw new HttpError(404, '그런 AI를 찾지 못했습니다.');
+    return agent;
+  };
+
   const routes = [
     ['GET', /^\/api\/state$/, () => ({ app: APP_NAME, agents: hub.agents(), rooms: hub.rooms(), dataDir: config.dataDir, maxAutoTurns: config.maxAutoTurns })],
     ['POST', /^\/api\/agents\/rescan$/, async () => ({ agents: await rescan() })],
+    ['POST', /^\/api\/agents\/([\w-]+)\/install-page$/, async (m) => {
+      const { url } = agentFor(m[1]).setup.install;
+      try { await browse(url); } catch (e) {
+        log(`open ${url} failed: ${e?.message ?? e}`);
+        throw new UserError(`브라우저를 열지 못했습니다. 브라우저 주소창에 직접 입력해 주세요: ${url}`);
+      }
+      return {};
+    }],
+    ['POST', /^\/api\/agents\/([\w-]+)\/login$/, async (m) => {
+      const agent = agentFor(m[1]);
+      if (!agent.installed || !agent.setup.login.canOpen) throw new UserError(`${agent.name}의 로그인 창을 열 수 없습니다. 안내에 적힌 방법으로 로그인해 주세요.`);
+      // openLogin explains its own failures in the person's words; pass them on instead of a generic error.
+      try { await openLogin(agent); } catch (e) {
+        log(`login window for ${agent.id} failed: ${e?.cause?.message ?? e?.message ?? e}`);
+        throw new UserError(e?.message || '로그인 창을 열지 못했습니다.');
+      }
+      return {};
+    }],
     ['POST', /^\/api\/pick-folder$/, async () => ({ path: await choose() })],
     ['POST', /^\/api\/rooms$/, (m, body) => ({ room: hub.createRoom(body) })],
     ['PATCH', /^\/api\/rooms\/([\w-]+)$/, (m, body) => ({ room: hub.updateRoom(m[1], body) })],
