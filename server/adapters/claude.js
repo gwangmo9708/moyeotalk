@@ -1,0 +1,264 @@
+// Claude member: drives Claude Code through the Agent SDK. One SDK query per turn, resumed by session id.
+// Contract: docs/adapter-contract.md
+import { execFile } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { promisify } from 'node:util';
+
+const run = promisify(execFile);
+
+// Tools that only look at things. When the SDK still asks about one (a path outside the room's folder,
+// a web address), the user decides, even in a read-only room.
+const READ_TOOLS = new Set(['Read', 'Glob', 'Grep', 'LS', 'NotebookRead', 'WebSearch', 'WebFetch']);
+const FILE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
+const COMMAND_TOOLS = new Set(['Bash', 'PowerShell']);
+
+const clip = (s, n = 4000) => (s.length > n ? `${s.slice(0, n)}\n… (${s.length - n}자 생략)` : s);
+const base = (p) => (typeof p === 'string' && p ? path.basename(p) : '파일');
+
+/** What a tool call is, in the user's words. */
+export function describeTool(name, input = {}) {
+  if (COMMAND_TOOLS.has(name)) return { kind: 'command', title: '명령 실행', detail: clip(String(input.command ?? '')) };
+  if (name === 'Write') return { kind: 'file', title: `파일 쓰기: ${base(input.file_path)}`, detail: clip(`${input.file_path}\n\n${input.content ?? ''}`) };
+  if (name === 'Edit' || name === 'MultiEdit') {
+    const edits = input.edits ?? [{ old_string: input.old_string, new_string: input.new_string }];
+    const diff = edits.map((e) => `- ${String(e.old_string ?? '').split('\n').join('\n- ')}\n+ ${String(e.new_string ?? '').split('\n').join('\n+ ')}`).join('\n\n');
+    return { kind: 'file', title: `파일 수정: ${base(input.file_path)}`, detail: clip(`${input.file_path}\n\n${diff}`) };
+  }
+  if (name === 'NotebookEdit') return { kind: 'file', title: `노트북 수정: ${base(input.notebook_path)}`, detail: String(input.notebook_path ?? '') };
+  if (name === 'Read') return { kind: 'tool', title: `파일 읽기: ${base(input.file_path)}`, detail: String(input.file_path ?? '') };
+  if (name === 'Glob' || name === 'Grep') return { kind: 'tool', title: `검색: ${input.pattern ?? ''}`, detail: String(input.path ?? '') };
+  if (name === 'WebSearch') return { kind: 'tool', title: `웹 검색: ${input.query ?? ''}`, detail: '' };
+  if (name === 'WebFetch') return { kind: 'tool', title: '웹 페이지 읽기', detail: String(input.url ?? '') };
+  if (name === 'Agent' || name === 'Task') return { kind: 'tool', title: `하위 작업: ${input.description ?? ''}`, detail: '' };
+  if (name === 'TodoWrite') return { kind: 'tool', title: '할 일 목록 정리', detail: '' };
+  return { kind: 'tool', title: `도구 사용: ${name}`, detail: clip(JSON.stringify(input, null, 2), 1500) };
+}
+
+/** Find the installed Claude Code and whether someone is signed in. Never runs a .cmd shim through a shell. */
+export async function detectClaude(env = process.env) {
+  const home = os.homedir();
+  const loggedIn = fs.existsSync(path.join(home, '.claude', '.credentials.json')) || Boolean(env.ANTHROPIC_API_KEY) || null;
+  const found = { installed: false, version: null, path: null, loggedIn, note: 'Claude Code가 설치되어 있지 않습니다. https://claude.com/claude-code 에서 설치할 수 있습니다.' };
+
+  const candidates = [path.join(home, '.local', 'bin', process.platform === 'win32' ? 'claude.exe' : 'claude')];
+  for (const dir of (env.PATH || env.Path || '').split(path.delimiter).filter(Boolean)) {
+    for (const file of process.platform === 'win32' ? ['claude.exe', 'claude.cmd'] : ['claude']) candidates.push(path.join(dir, file));
+  }
+  for (const file of candidates) {
+    if (!fs.existsSync(file)) continue;
+    let version = null;
+    try {
+      if (file.endsWith('.cmd')) {
+        // npm shim: the real package sits next to it.
+        version = JSON.parse(fs.readFileSync(path.join(path.dirname(file), 'node_modules', '@anthropic-ai', 'claude-code', 'package.json'), 'utf8')).version;
+      } else {
+        version = (await run(file, ['--version'], { timeout: 8000, windowsHide: true })).stdout.trim().split(/\s+/)[0];
+      }
+    } catch { /* installed, version unknown */ }
+    return { installed: true, version, path: file, loggedIn, note: loggedIn ? '' : '로그인 상태를 확인하지 못했습니다. 터미널에서 claude 를 한 번 실행해 로그인해 주세요.' };
+  }
+  return found;
+}
+
+class ClaudeSession {
+  #opts; #resumeId; #abort = null; #stopped = false; #interrupted = false;
+  #approvals = new Map(); // id -> { resolve, input, suggestions }
+  #questions = new Map(); // id -> { resolve, input }
+  #query;
+  #stream = null; // the running SDK query, kept so it can be interrupted
+  #started = new Set(); // tool calls shown as activity, so their results can be matched
+
+  constructor(opts, queryFn) {
+    this.#opts = opts;
+    this.#resumeId = opts.resumeId;
+    this.#query = queryFn;
+  }
+
+  #emit(ev) {
+    try { this.#opts.onEvent(ev); } catch { /* the room must not break the turn */ }
+  }
+
+  async send(text) {
+    if (this.#stopped) return this.#emit({ type: 'done', status: 'failed', error: '종료된 세션입니다.' });
+    this.#interrupted = false;
+    this.#abort = new AbortController();
+    let done = null;
+    let endTurn;
+    const turnOver = new Promise((resolve) => { endTurn = resolve; });
+    try {
+      const { permissionMode, cwd, instructions } = this.#opts;
+      const query = this.#query ?? (await import('@anthropic-ai/claude-agent-sdk')).query;
+      // The prompt goes in as a stream that stays open until the turn's result arrives. Only then can the SDK
+      // stop a turn at once; an abort signal alone lets Claude keep writing for several seconds.
+      const prompt = (async function* () {
+        yield { type: 'user', message: { role: 'user', content: text }, parent_tool_use_id: null };
+        await turnOver;
+      })();
+      const stream = query({
+        prompt,
+        options: {
+          cwd,
+          resume: this.#resumeId,
+          abortController: this.#abort,
+          includePartialMessages: true,
+          // 'auto' lets Claude edit files inside the room's folder; commands still come to the user.
+          permissionMode: permissionMode === 'auto' ? 'acceptEdits' : 'default',
+          // Project rules (CLAUDE.md) apply; the user's personal plugins and hooks stay out of the chat room.
+          settingSources: ['project'],
+          // In a read-only room the tools that change things are taken away outright, so that a project's own
+          // allow rules (which the SDK checks before asking us) cannot let them through.
+          disallowedTools: permissionMode === 'readonly' ? [...FILE_TOOLS, ...COMMAND_TOOLS] : [],
+          systemPrompt: { type: 'preset', preset: 'claude_code', append: instructions || undefined },
+          canUseTool: (name, input, o) => this.#canUseTool(name, input, o),
+        },
+      });
+      this.#stream = stream;
+      for await (const m of stream) {
+        const result = this.#onMessage(m);
+        if (result) { done = result; endTurn(); }
+      }
+    } catch (e) {
+      // After the result has arrived, the SDK closing down with an error is not news.
+      if (!this.#interrupted && !done) {
+        this.#emit({ type: 'error', message: String(e?.message ?? e), fatal: false });
+        done = { type: 'done', status: 'failed', error: String(e?.message ?? e) };
+      }
+    } finally {
+      endTurn();
+      this.#stream = null;
+      this.#abort = null;
+      this.#settleAll();
+    }
+    if (this.#interrupted) done = { type: 'done', status: 'interrupted' };
+    this.#emit(done ?? { type: 'done', status: 'failed', error: 'Claude가 응답 없이 종료했습니다.' });
+  }
+
+  /** Turns one SDK message into room events. Returns the `done` event when the turn's result arrives. */
+  #onMessage(m) {
+    if (m.type === 'system' && m.subtype === 'init' && m.session_id && m.session_id !== this.#resumeId) {
+      this.#resumeId = m.session_id;
+      this.#emit({ type: 'session', resumeId: m.session_id });
+    } else if (m.type === 'stream_event' && m.parent_tool_use_id == null) {
+      const e = m.event;
+      if (e.type === 'content_block_delta' && e.delta.type === 'text_delta' && e.delta.text) this.#emit({ type: 'delta', text: e.delta.text });
+    } else if (m.type === 'assistant' && m.parent_tool_use_id == null) {
+      for (const block of m.message.content) {
+        // Text cut short by a stop is left as the unfinished bubble it is, not presented as a finished reply.
+        if (block.type === 'text' && block.text.trim() && !this.#interrupted) this.#emit({ type: 'message', text: block.text });
+        if (block.type === 'tool_use' && block.name !== 'AskUserQuestion') {
+          const d = describeTool(block.name, block.input);
+          this.#started.add(block.id);
+          this.#emit({ type: 'activity', id: block.id, kind: d.kind, title: d.title, detail: d.detail || undefined, status: 'started' });
+        }
+      }
+    } else if (m.type === 'user' && m.parent_tool_use_id == null && Array.isArray(m.message?.content)) {
+      for (const block of m.message.content) {
+        if (block.type === 'tool_result' && this.#started.delete(block.tool_use_id)) this.#emit({ type: 'activity', id: block.tool_use_id, kind: 'tool', title: '도구 결과', status: block.is_error ? 'failed' : 'completed' });
+      }
+    } else if (m.type === 'result') {
+      if (m.subtype === 'success' && !m.is_error) return { type: 'done', status: 'completed' };
+      return { type: 'done', status: 'failed', error: String(m.result || m.subtype || '알 수 없는 오류') };
+    }
+    return null;
+  }
+
+  async #canUseTool(name, input, o) {
+    if (name === 'AskUserQuestion') return this.#ask(input, o);
+
+    const d = describeTool(name, input);
+    const id = randomUUID();
+    if (this.#opts.permissionMode === 'readonly' && !READ_TOOLS.has(name)) {
+      this.#emit({ type: 'approvalResolved', id, decision: 'deny', by: 'auto' });
+      return { behavior: 'deny', message: '이 대화방은 읽기 전용이라 파일 수정과 명령 실행을 할 수 없습니다. 필요한 내용을 말로 설명해 주세요.' };
+    }
+    const kind = READ_TOOLS.has(name) ? 'permission' : FILE_TOOLS.has(name) ? 'file' : COMMAND_TOOLS.has(name) ? 'command' : 'tool';
+    const suggestions = Array.isArray(o.suggestions) ? o.suggestions.map((s) => ({ ...s, destination: 'session' })) : [];
+    const title = kind === 'permission' ? `작업 폴더 밖 접근: ${d.title}` : d.title;
+
+    const decision = await new Promise((resolve) => {
+      this.#approvals.set(id, { resolve });
+      o.signal?.addEventListener('abort', () => resolve('aborted'), { once: true });
+      this.#emit({ type: 'approval', id, kind, title, detail: d.detail || o.blockedPath || '', canAllowSession: suggestions.length > 0 });
+    });
+    this.#approvals.delete(id);
+
+    if (decision === 'aborted') {
+      this.#emit({ type: 'approvalResolved', id, decision: 'deny', by: 'agent' });
+      return { behavior: 'deny', message: '요청이 취소되었습니다.' };
+    }
+    this.#emit({ type: 'approvalResolved', id, decision, by: 'user' });
+    if (decision === 'deny') return { behavior: 'deny', message: '사용자가 거절했습니다. 다른 방법을 제안하거나 이유를 물어보세요.' };
+    return { behavior: 'allow', updatedInput: input, ...(decision === 'allowSession' ? { updatedPermissions: suggestions } : {}) };
+  }
+
+  async #ask(input, o) {
+    const id = randomUUID();
+    const questions = (input.questions ?? []).map((q, i) => ({
+      id: String(q.question ?? `q${i}`),
+      text: String(q.question ?? ''),
+      options: (q.options ?? []).map((opt) => ({ label: String(opt.label), description: opt.description ? String(opt.description) : undefined })),
+      multiSelect: Boolean(q.multiSelect),
+    }));
+    if (!questions.length) return { behavior: 'deny', message: '질문 내용이 없습니다.' };
+
+    const answers = await new Promise((resolve) => {
+      this.#questions.set(id, { resolve });
+      o.signal?.addEventListener('abort', () => resolve(null), { once: true });
+      this.#emit({ type: 'question', id, questions });
+    });
+    this.#questions.delete(id);
+    if (!answers) return { behavior: 'deny', message: '사용자가 답하지 않았습니다. 대화 메시지로 다시 물어보세요.' };
+    const flat = Object.fromEntries(Object.entries(answers).map(([k, v]) => [k, Array.isArray(v) ? v.join(', ') : String(v)]));
+    return { behavior: 'allow', updatedInput: { ...input, answers: flat } };
+  }
+
+  #settleAll() {
+    for (const { resolve } of this.#approvals.values()) resolve('aborted');
+    for (const { resolve } of this.#questions.values()) resolve(null);
+  }
+
+  respondApproval(id, decision) {
+    const pending = this.#approvals.get(id);
+    if (!pending || !['allow', 'allowSession', 'deny'].includes(decision)) return false;
+    this.#approvals.delete(id); // at once, so a second click cannot answer the same card
+    pending.resolve(decision);
+    return true;
+  }
+
+  respondQuestion(id, answers) {
+    const pending = this.#questions.get(id);
+    if (!pending || !answers || typeof answers !== 'object') return false;
+    this.#questions.delete(id);
+    pending.resolve(answers);
+    return true;
+  }
+
+  async interrupt() {
+    if (!this.#abort) return;
+    this.#interrupted = true;
+    const abort = this.#abort;
+    setTimeout(() => abort.abort(), 5000).unref(); // in case the request to stop goes unanswered
+    await this.#stream?.interrupt().catch(() => abort.abort());
+  }
+
+  async stop() {
+    this.#stopped = true;
+    await this.interrupt();
+  }
+}
+
+export function createClaudeAdapter({ query } = {}) {
+  return {
+    id: 'claude',
+    name: 'Claude',
+    kind: 'claude',
+    capabilities: { approvals: true, questions: true, resume: true, streaming: true },
+    detect: () => detectClaude(),
+    createSession: (opts) => new ClaudeSession(opts, query),
+  };
+}
+
+export default createClaudeAdapter();

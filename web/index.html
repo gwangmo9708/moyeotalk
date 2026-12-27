@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>모여톡</title>
+  <link rel="icon" href="/icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div id="app" class="app">
+    <aside class="sidebar" aria-label="대화방 목록">
+      <header class="sidebar-head">
+        <h1 class="brand"><img src="/icon.svg" alt="" width="28" height="28">모여톡</h1>
+        <button id="new-room" class="btn btn-primary btn-small" type="button">새 대화방</button>
+      </header>
+      <nav id="room-list" class="room-list"></nav>
+      <footer class="sidebar-foot">
+        <div id="agent-summary" class="agent-summary"></div>
+        <button id="rescan" class="btn btn-quiet btn-small" type="button" title="이 PC에 설치된 AI 프로그램을 다시 찾습니다">AI 다시 찾기</button>
+      </footer>
+    </aside>
+
+    <main id="main" class="main"></main>
+    <aside id="drawer" class="drawer" hidden aria-label="대화방 정보"></aside>
+  </div>
+
+  <div id="modal-root"></div>
+  <div id="toasts" class="toasts" role="status" aria-live="polite"></div>
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

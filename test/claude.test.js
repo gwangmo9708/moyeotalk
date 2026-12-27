@@ -1,0 +1,141 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { createClaudeAdapter, describeTool } from '../server/adapters/claude.js';
+import { isAdapterEvent } from '../server/adapters/contract.js';
+
+/**
+ * A stand-in for the SDK's query(): `play(options, text)` is an async generator of SDK messages.
+ * It records the options it was called with and whether interrupt() was used.
+ */
+function fakeSdk(play) {
+  const seen = { calls: [], interrupted: 0 };
+  const query = ({ prompt, options }) => {
+    seen.calls.push(options);
+    let stop;
+    const stopped = new Promise((resolve) => { stop = resolve; });
+    const stream = (async function* () {
+      const first = await prompt[Symbol.asyncIterator]().next();
+      yield { type: 'system', subtype: 'init', session_id: 'session-1' };
+      yield* play(options, first.value.message.content, stopped);
+    })();
+    stream.interrupt = async () => { seen.interrupted += 1; stop(); };
+    return stream;
+  };
+  return { query, seen };
+}
+const say = (text) => ({ type: 'assistant', parent_tool_use_id: null, message: { content: [{ type: 'text', text }] } });
+const ok = { type: 'result', subtype: 'success', is_error: false };
+
+function open(play, opts = {}) {
+  const { query, seen } = fakeSdk(play);
+  const events = [];
+  const session = createClaudeAdapter({ query }).createSession({ roomId: 'r', cwd: 'C:\\work', permissionMode: 'ask', instructions: '규칙', onEvent: (ev) => events.push(ev), ...opts });
+  return { session, events, seen, types: () => events.map((e) => e.type) };
+}
+
+test('a plain reply: session id, streamed text, the finished message, done', async () => {
+  const t = open(async function* (options, text) {
+    yield { type: 'stream_event', parent_tool_use_id: null, event: { type: 'content_block_delta', delta: { type: 'text_delta', text: '안녕' } } };
+    yield say(`안녕: ${text}`);
+    yield ok;
+  });
+  await t.session.send('질문');
+  assert.deepEqual(t.types(), ['session', 'delta', 'message', 'done']);
+  assert.equal(t.events[0].resumeId, 'session-1');
+  assert.equal(t.events[2].text, '안녕: 질문');
+  assert.equal(t.events[3].status, 'completed');
+  assert.ok(t.events.every(isAdapterEvent), 'every event follows the adapter contract');
+  const options = t.seen.calls[0];
+  assert.equal(options.permissionMode, 'default');
+  assert.deepEqual(options.settingSources, ['project']);
+  assert.equal(options.systemPrompt.append, '규칙');
+  assert.deepEqual(options.disallowedTools, []);
+
+  await t.session.send('두 번째');
+  assert.equal(t.seen.calls[1].resume, 'session-1', 'the next turn continues the same Claude session');
+});
+
+test('a tool that needs approval waits for the user, then runs with their answer', async () => {
+  let verdict;
+  const t = open(async function* (options) {
+    yield { type: 'assistant', parent_tool_use_id: null, message: { content: [{ type: 'tool_use', id: 'tool-1', name: 'Bash', input: { command: 'npm test' } }] } };
+    verdict = await options.canUseTool('Bash', { command: 'npm test' }, { signal: new AbortController().signal, suggestions: [{ type: 'addRules', destination: 'localSettings' }] });
+    yield { type: 'user', parent_tool_use_id: null, message: { content: [{ type: 'tool_result', tool_use_id: 'tool-1', is_error: false }] } };
+    yield say('테스트 통과');
+    yield ok;
+  });
+  const turn = t.session.send('테스트 돌려 줘');
+  while (!t.events.some((e) => e.type === 'approval')) await new Promise((r) => setTimeout(r, 2));
+  const card = t.events.find((e) => e.type === 'approval');
+  assert.deepEqual([card.kind, card.title, card.detail, card.canAllowSession], ['command', '명령 실행', 'npm test', true]);
+  assert.equal(t.session.respondApproval('wrong-id', 'allow'), false);
+  assert.equal(t.session.respondApproval(card.id, 'allowSession'), true);
+  assert.equal(t.session.respondApproval(card.id, 'allow'), false, 'a card is answered once');
+  await turn;
+  assert.equal(verdict.behavior, 'allow');
+  assert.deepEqual(verdict.updatedPermissions, [{ type: 'addRules', destination: 'session' }], '"this session" never becomes a saved rule');
+  assert.deepEqual(t.events.filter((e) => e.type === 'activity').map((e) => e.status), ['started', 'completed']);
+  assert.deepEqual(t.events.find((e) => e.type === 'approvalResolved'), { type: 'approvalResolved', id: card.id, decision: 'allowSession', by: 'user' });
+  assert.ok(t.events.every(isAdapterEvent));
+});
+
+test('a read-only room takes the changing tools away and refuses them without asking', async () => {
+  let verdict;
+  const t = open(async function* (options) {
+    verdict = await options.canUseTool('Write', { file_path: 'C:\\work\\a.txt', content: 'x' }, { signal: new AbortController().signal });
+    yield say('읽기 전용이라 못 썼어요');
+    yield ok;
+  }, { permissionMode: 'readonly' });
+  await t.session.send('써 줘');
+  assert.ok(['Write', 'Edit', 'Bash', 'PowerShell'].every((tool) => t.seen.calls[0].disallowedTools.includes(tool)));
+  assert.equal(verdict.behavior, 'deny');
+  assert.equal(t.events.some((e) => e.type === 'approval'), false);
+  assert.equal(t.events.find((e) => e.type === 'approvalResolved').by, 'auto');
+});
+
+test("Claude's question becomes a question card and gets the user's answer", async () => {
+  let verdict;
+  const input = { questions: [{ question: '어느 쪽으로 할까요?', options: [{ label: 'A안', description: '빠름' }, { label: 'B안' }], multiSelect: false }] };
+  const t = open(async function* (options) {
+    verdict = await options.canUseTool('AskUserQuestion', input, { signal: new AbortController().signal });
+    yield ok;
+  });
+  const turn = t.session.send('골라야 해');
+  while (!t.events.some((e) => e.type === 'question')) await new Promise((r) => setTimeout(r, 2));
+  const card = t.events.find((e) => e.type === 'question');
+  assert.ok(isAdapterEvent(card));
+  assert.equal(card.questions[0].options[0].label, 'A안');
+  assert.equal(t.session.respondQuestion(card.id, { '어느 쪽으로 할까요?': ['B안'] }), true);
+  await turn;
+  assert.deepEqual(verdict.updatedInput.answers, { '어느 쪽으로 할까요?': 'B안' });
+});
+
+test('stop interrupts at once and the cut-off text is not presented as a finished reply', async () => {
+  const t = open(async function* (options, text, stopped) {
+    yield { type: 'stream_event', parent_tool_use_id: null, event: { type: 'content_block_delta', delta: { type: 'text_delta', text: '쓰는 중' } } };
+    await stopped;
+    yield say('쓰는 중');
+    yield { type: 'result', subtype: 'error_during_execution', is_error: true };
+  });
+  const turn = t.session.send('긴 글');
+  while (!t.events.some((e) => e.type === 'delta')) await new Promise((r) => setTimeout(r, 2));
+  await t.session.interrupt();
+  await turn;
+  assert.equal(t.seen.interrupted, 1);
+  assert.deepEqual(t.types(), ['session', 'delta', 'done']);
+  assert.equal(t.events.at(-1).status, 'interrupted');
+  await t.session.interrupt(); // nothing running: must not throw
+});
+
+test('a crash in the SDK ends the turn as failed, with the reason', async () => {
+  const t = open(async function* () { throw new Error('연결이 끊겼습니다'); });
+  await t.session.send('안녕');
+  assert.deepEqual(t.events.at(-1), { type: 'done', status: 'failed', error: '연결이 끊겼습니다' });
+});
+
+test('describeTool puts tool calls in the user\'s words', () => {
+  assert.deepEqual(describeTool('Bash', { command: 'dir' }), { kind: 'command', title: '명령 실행', detail: 'dir' });
+  assert.equal(describeTool('Write', { file_path: 'C:\\work\\메모.md', content: '# 메모' }).title, '파일 쓰기: 메모.md');
+  assert.match(describeTool('Edit', { file_path: 'C:\\work\\a.js', old_string: 'a', new_string: 'b' }).detail, /- a\n\+ b/);
+  assert.equal(describeTool('SomethingNew', { x: 1 }).title, '도구 사용: SomethingNew');
+});

@@ -1,0 +1,662 @@
+// 모여톡 chat window. The server holds the truth; this file draws it and sends what the user does.
+import { renderMarkdown } from './markdown.js';
+
+// ---------- small helpers ----------
+const $ = (sel, root = document) => root.querySelector(sel);
+function h(tag, props = {}, ...children) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(props ?? {})) {
+    if (v == null || v === false) continue;
+    if (k === 'class') el.className = v;
+    else if (k === 'html') el.innerHTML = v;
+    else if (k === 'style') el.style.cssText = v;
+    else if (k.startsWith('on')) el.addEventListener(k.slice(2), v);
+    else if (k === 'dataset') Object.assign(el.dataset, v);
+    else if (k in el && typeof v !== 'string') el[k] = v;
+    else el.setAttribute(k, v === true ? '' : v);
+  }
+  el.append(...children.flat().filter((c) => c != null && c !== false));
+  return el;
+}
+/** Replaces an element's children, skipping the empty slots that conditional pieces leave behind. */
+const fill = (el, ...kids) => el.replaceChildren(...kids.flat().filter((c) => c != null && c !== false));
+const ICONS = {
+  people: '<path d="M8 11a3 3 0 1 0 0-6 3 3 0 0 0 0 6Zm8 0a3 3 0 1 0 0-6 3 3 0 0 0 0 6ZM2.5 18.5c0-2.6 2.5-4.5 5.5-4.5s5.5 1.9 5.5 4.5M14.5 14.2c.5-.1 1-.2 1.5-.2 3 0 5.5 1.9 5.5 4.5"/>',
+  folder: '<path d="M3 7.5A2.5 2.5 0 0 1 5.5 5h3.6l2 2h7.4A2.5 2.5 0 0 1 21 9.5v7a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 3 16.5z"/>',
+  send: '<path d="M12 19V6m0 0-5.5 5.5M12 6l5.5 5.5"/>',
+  close: '<path d="m6 6 12 12M18 6 6 18"/>',
+  back: '<path d="m14 6-6 6 6 6"/>',
+  down: '<path d="m6 9 6 6 6-6"/>',
+};
+const icon = (name, size = 20) => h('span', { style: 'display:grid', html: `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[name]}</svg>` });
+
+const LOOKS = { claude: ['#E36F3D', 'Cl'], codex: ['#12A583', 'Cx'], gemini: ['#4C7DF0', 'Ge'], copilot: ['#8B5CF6', 'Cp'], fake: ['#E2508E', '봇'] };
+const SPARE = ['#C98A00', '#0E8FB8', '#B0489A', '#5B7A2E'];
+function look(id) {
+  if (LOOKS[id]) return LOOKS[id];
+  const n = [...id].reduce((a, c) => a + c.charCodeAt(0), 0);
+  return [SPARE[n % SPARE.length], (agentName(id) || id).slice(0, 2)];
+}
+const MODES = {
+  readonly: ['읽기만', 'AI가 파일을 보고 답만 합니다. 파일 수정과 명령 실행은 하지 않습니다.'],
+  ask: ['물어보고 실행', '파일을 고치거나 명령을 실행하기 전에, 이 방에서 내 승인을 받습니다. 작업 폴더를 읽는 일은 바로 합니다.'],
+  auto: ['알아서 실행', '작업 폴더 안에서는 승인 없이 파일을 고치고, AI에 따라 명령도 실행합니다. 폴더 밖의 일은 승인을 받습니다.'],
+};
+/** One line under an AI's name: whether it can be invited, and what the user should know first. */
+function agentNote(a) {
+  if (!a.installed) return '이 PC에 설치되어 있지 않습니다';
+  if (a.loggedIn === false) return '로그인이 필요합니다';
+  if (a.capabilities && !a.capabilities.approvals) return '승인 카드 없이 자체 설정대로 동작합니다';
+  return a.version ? `버전 ${a.version}` : '사용할 수 있습니다';
+}
+/** A name with the Korean particle that fits it. Latin names are judged by their last letter. */
+function josa(name, afterConsonant, afterVowel) {
+  const last = name.trim().at(-1) ?? '';
+  const code = last.charCodeAt(0);
+  const closed = code >= 0xac00 && code <= 0xd7a3 ? (code - 0xac00) % 28 !== 0 : /[bcdfgklmnpqrtvz]/i.test(last);
+  return name + (closed ? afterConsonant : afterVowel);
+}
+const STATUS_TEXT = { working: '답하는 중', waiting: '내 응답을 기다리는 중', queued: '차례를 기다리는 중' };
+
+// The launch token arrives once in the address; it is kept for this window only and taken out of the address bar.
+const TOKEN = (() => {
+  const url = new URL(location.href);
+  const given = url.searchParams.get('t');
+  if (given) { sessionStorage.setItem('moyeotalk-token', given); history.replaceState(null, '', url.pathname); }
+  return sessionStorage.getItem('moyeotalk-token') ?? '';
+})();
+
+async function api(method, url, body) {
+  let res;
+  try {
+    res = await fetch(url, { method, headers: { Authorization: `Bearer ${TOKEN}`, ...(body ? { 'Content-Type': 'application/json' } : {}) }, body: body ? JSON.stringify(body) : undefined });
+  } catch {
+    throw new Error('모여톡과 연결이 끊겼습니다. 프로그램을 다시 실행해 주세요.');
+  }
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || '요청을 처리하지 못했습니다.');
+  return data;
+}
+function toast(text, kind = '') {
+  const el = h('div', { class: `toast ${kind}` }, text);
+  $('#toasts').append(el);
+  setTimeout(() => el.remove(), kind === 'error' ? 5000 : 2600);
+}
+const guard = (fn) => async (...args) => { try { return await fn(...args); } catch (e) { toast(e.message, 'error'); } };
+const timeOf = (ms) => new Date(ms).toLocaleTimeString('ko-KR', { hour: 'numeric', minute: '2-digit' });
+const dayOf = (ms) => new Date(ms).toLocaleDateString('ko-KR', { year: 'numeric', month: 'long', day: 'numeric', weekday: 'long' });
+const sameDay = (a, b) => new Date(a).toDateString() === new Date(b).toDateString();
+const shortTime = (ms) => (sameDay(ms, Date.now()) ? timeOf(ms) : new Date(ms).toLocaleDateString('ko-KR', { month: 'long', day: 'numeric' }));
+
+// ---------- state ----------
+const state = {
+  agents: [],
+  rooms: [], // newest activity first, as the server sends them
+  current: null, // room id
+  messages: [], // of the current room, oldest first
+  hasMore: false,
+  drawer: false,
+};
+const agentOf = (id) => state.agents.find((a) => a.id === id);
+const agentName = (id) => (id === 'user' ? '나' : agentOf(id)?.name ?? id);
+const room = () => state.rooms.find((r) => r.id === state.current);
+const memberNames = (r) => r.members.map(agentName);
+
+function avatar(id, { size = '', status = '' } = {}) {
+  const [color, initials] = look(id);
+  return h('span', { class: `avatar ${size}`, style: `--c:${color}`, dataset: status ? { status } : {}, title: agentName(id) }, initials);
+}
+function cluster(r) {
+  const ids = r.members.slice(0, 4);
+  return h('span', { class: 'cluster', dataset: { n: ids.length > 2 ? 'many' : String(ids.length) } }, ids.map((id) => avatar(id, { status: r.status[id] })));
+}
+
+// ---------- sidebar ----------
+function renderRooms() {
+  const list = $('#room-list');
+  if (!state.rooms.length) {
+    fill(list, h('p', { class: 'list-empty' }, '아직 대화방이 없습니다.'));
+  } else {
+    fill(list, ...state.rooms.map((r) => {
+      const busy = Object.entries(r.status).find(([, s]) => s === 'waiting') ?? Object.entries(r.status).find(([, s]) => s === 'working');
+      let preview = h('span', { class: 'room-preview' }, r.last ? `${r.last.sender === 'user' ? '' : `${agentName(r.last.sender)}: `}${r.last.text}` : '대화를 시작해 보세요');
+      if (busy) preview = h('span', { class: `room-preview ${busy[1] === 'waiting' ? 'needs-you' : 'live'}` }, busy[1] === 'waiting' ? `${josa(agentName(busy[0]), '이', '가')} 내 응답을 기다려요` : `${josa(agentName(busy[0]), '이', '가')} 답하는 중…`);
+      return h('button', { class: 'room-item', type: 'button', 'aria-current': r.id === state.current ? 'true' : null, onclick: () => openRoom(r.id) },
+        cluster(r),
+        h('span', { class: 'room-text' },
+          h('span', { class: 'room-top' }, h('span', { class: 'room-name' }, r.name), r.last && h('span', { class: 'room-time' }, shortTime(r.last.at))),
+          h('span', { class: 'room-bottom' }, preview, r.unread > 0 && r.id !== state.current && h('span', { class: 'badge' }, r.unread > 99 ? '99+' : r.unread))));
+    }));
+  }
+  const ready = state.agents.filter((a) => a.installed);
+  fill($('#agent-summary'), ...ready.slice(0, 5).map((a) => avatar(a.id, { size: 'small' })), h('span', {}, ready.length ? `AI ${ready.length}개 연결됨` : '연결된 AI 없음'));
+  const unread = state.rooms.reduce((n, r) => n + (r.id === state.current ? 0 : r.unread), 0);
+  document.title = unread ? `(${unread}) 모여톡` : '모여톡';
+}
+
+// ---------- chat: skeleton ----------
+function renderMain() {
+  const r = room();
+  const main = $('#main');
+  $('#app').dataset.view = r ? 'chat' : 'list';
+  if (!r) {
+    const ready = state.agents.filter((a) => a.installed);
+    fill(main, h('div', { class: 'welcome' }, h('div', { class: 'welcome-box' },
+      h('div', { class: 'table-scene', dataset: { n: String(Math.min((ready.length ? ready : state.agents).length, 3)) } }, (ready.length ? ready : state.agents).slice(0, 3).map((a) => avatar(a.id)), h('span', { class: 'avatar seat-you' }, '나')),
+      h('h2', {}, ready.length ? 'AI들을 한자리에 모아 보세요' : '이 PC에서 AI 프로그램을 찾지 못했습니다'),
+      h('p', {}, ready.length
+        ? `${josa(ready.map((a) => a.name).join(', '), '을', '를')} 초대할 수 있습니다. 방을 만들어 일을 맡기고, 승인도 그 방에서 처리하세요.`
+        : 'Claude Code나 Codex를 설치하고 로그인한 뒤, 왼쪽 아래의 "AI 다시 찾기"를 눌러 주세요.'),
+      ready.length ? h('button', { class: 'btn btn-primary', type: 'button', onclick: openNewRoom }, '새 대화방 만들기') : null)));
+    renderDrawer();
+    return;
+  }
+  const input = h('textarea', { id: 'input', rows: 1, placeholder: '메시지 입력 (@로 AI 지정, Shift+Enter로 줄바꿈)', 'aria-label': '메시지', oninput: onInput, onkeydown: onKey });
+  fill(main, 
+    h('header', { class: 'chat-head', id: 'chat-head' }),
+    h('div', { class: 'scroll-wrap' },
+      h('div', { class: 'messages', id: 'messages', onscroll: onScroll }),
+      h('button', { class: 'jump', id: 'jump', type: 'button', hidden: true, onclick: () => scrollDown(true) }, '새 메시지 보기')),
+    h('div', { class: 'typing', id: 'typing' }),
+    h('form', { class: 'composer', onsubmit: (e) => { e.preventDefault(); sendMessage(); } },
+      h('div', { class: 'mention-menu', id: 'mention-menu', hidden: true }),
+      input,
+      h('button', { class: 'btn btn-primary', id: 'send', type: 'submit', disabled: true, 'aria-label': '보내기', style: 'width:40px;padding:0;border-radius:12px' }, icon('send'))));
+  renderHead();
+  renderMessages();
+  renderTyping();
+  renderDrawer();
+  input.value = drafts.get(r.id) ?? '';
+  if (input.value) onInput({ target: input });
+  input.focus();
+}
+
+function renderHead() {
+  const r = room();
+  const head = $('#chat-head');
+  if (!r || !head) return;
+  fill(head, 
+    h('button', { class: 'icon-btn back', type: 'button', 'aria-label': '대화방 목록', onclick: () => { state.current = null; renderRooms(); renderMain(); } }, icon('back')),
+    h('div', { class: 'seats' }, r.members.map((id) => avatar(id, { status: r.status[id] }))),
+    h('div', { class: 'chat-title' },
+      h('h2', {}, r.name),
+      h('div', { class: 'chat-sub' }, `${r.members.length ? memberNames(r).join(', ') : '멤버 없음'} · ${MODES[r.permissionMode][0]}`)),
+    h('button', { class: 'icon-btn', type: 'button', title: '작업 폴더 열기', 'aria-label': '작업 폴더 열기', onclick: guard(() => api('POST', `/api/rooms/${r.id}/open-folder`)) }, icon('folder')),
+    h('button', { class: 'icon-btn', type: 'button', title: '멤버와 설정', 'aria-label': '멤버와 설정', 'aria-pressed': String(state.drawer), onclick: () => { state.drawer = !state.drawer; renderHead(); renderDrawer(); } }, icon('people')));
+}
+
+function renderTyping() {
+  const r = room();
+  const el = $('#typing');
+  if (!r || !el) return;
+  const active = r.members.filter((id) => r.status[id] && r.status[id] !== 'idle');
+  if (!active.length) return fill(el, );
+  const lead = active.find((id) => r.status[id] === 'waiting') ?? active.find((id) => r.status[id] === 'working') ?? active[0];
+  const others = active.filter((id) => id !== lead && r.status[id] === 'queued');
+  fill(el, 
+    r.status[lead] === 'working' ? h('span', { class: 'dots', style: `--c:${look(lead)[0]}` }, h('i'), h('i'), h('i')) : null,
+    h('span', {}, `${josa(agentName(lead), '이', '가')} ${STATUS_TEXT[r.status[lead]]}${others.length ? ` · 다음 차례 ${others.map(agentName).join(', ')}` : ''}`),
+    h('button', { class: 'btn btn-line btn-small', type: 'button', style: 'margin-left:auto', onclick: guard(() => api('POST', `/api/rooms/${r.id}/stop`)) }, '멈추기'));
+}
+
+// ---------- chat: messages ----------
+const isRow = (m) => m.kind !== 'system';
+function groupFlags(i) {
+  const m = state.messages[i];
+  const prev = state.messages[i - 1];
+  const next = state.messages[i + 1];
+  const joins = (a, b) => a && b && isRow(a) && isRow(b) && a.sender === b.sender && sameDay(a.createdAt, b.createdAt);
+  return { first: !joins(prev, m), last: !joins(m, next) };
+}
+
+function bubbleHtml(m) {
+  const names = [...(room()?.members.map(agentName) ?? []), '모두', '전체'];
+  return renderMarkdown(m.text, names);
+}
+
+function workView(m, open) {
+  const items = m.meta.items ?? [];
+  const running = items.filter((i) => i.status === 'started').length;
+  const label = running ? `${items.find((i) => i.status === 'started').title}` : `작업 ${items.length}개 완료`;
+  return h('details', { class: 'work', open },
+    h('summary', {}, label, items.length > 1 && running ? ` 외 ${items.length - 1}개` : ''),
+    h('ul', {}, items.map((i) => h('li', { dataset: { status: i.status } }, h('span', { class: 'dot' }),
+      h('div', { style: 'min-width:0;flex:1' }, i.title + (i.status === 'failed' ? ' (실패)' : ''), i.detail ? h('pre', {}, i.detail) : null)))));
+}
+
+const RESULT = { allow: ['허용했습니다', 'yes'], allowSession: ['이번 세션 동안 허용했습니다', 'yes'], deny: ['거절했습니다', 'no'], expired: ['응답하기 전에 작업이 끝났습니다', ''], answered: ['답을 보냈습니다', 'yes'] };
+
+function approvalView(m) {
+  const { cardId, title, detail, canAllowSession, state: st, by } = m.meta;
+  const answer = (value) => guard(() => api('POST', `/api/rooms/${m.roomId}/cards/${encodeURIComponent(cardId)}`, { answer: value }));
+  return h('div', { class: 'card', dataset: { state: st } },
+    h('div', { class: 'card-head' }, st === 'pending' ? `${josa(agentName(m.sender), '이', '가')} 승인을 요청했습니다` : '승인 요청'),
+    h('div', { class: 'card-body' }, h('div', { class: 'card-title' }, title),
+      // Once answered, the long detail folds away so the conversation stays readable.
+      !detail ? null : st === 'pending' ? h('pre', { class: 'card-detail' }, detail) : h('details', { class: 'card-more' }, h('summary', {}, '요청 내용 보기'), h('pre', { class: 'card-detail' }, detail))),
+    st === 'pending'
+      ? h('div', { class: 'card-actions' },
+        h('button', { class: 'btn btn-ok btn-small', type: 'button', onclick: answer('allow') }, '허용'),
+        canAllowSession ? h('button', { class: 'btn btn-line btn-small', type: 'button', onclick: answer('allowSession') }, '이번 세션 동안 허용') : null,
+        h('button', { class: 'btn btn-danger btn-small', type: 'button', onclick: answer('deny') }, '거절'))
+      : h('div', { class: `card-result ${RESULT[st]?.[1] ?? ''}` }, by === 'auto' ? '방 권한 설정에 따라 자동으로 거절했습니다' : by === 'agent' && st === 'deny' ? '요청이 취소되었습니다' : RESULT[st]?.[0] ?? st));
+}
+
+function questionView(m) {
+  const { cardId, questions, state: st, answers } = m.meta;
+  if (st !== 'pending') {
+    return h('div', { class: 'card', dataset: { state: st } },
+      h('div', { class: 'card-head' }, '질문'),
+      h('div', { class: 'card-body' }, questions.map((q) => h('div', { class: 'q-block' }, h('div', { class: 'card-title' }, q.text),
+        answers?.[q.id] ? h('div', { class: 'card-result yes', style: 'padding:4px 0 0' }, [].concat(answers[q.id]).join(', ')) : null))),
+      st === 'expired' ? h('div', { class: 'card-result' }, RESULT.expired[0]) : null);
+  }
+  const form = h('form', { class: 'card', dataset: { state: st }, onsubmit: guard(async (e) => {
+    e.preventDefault();
+    const result = {};
+    for (const q of questions) {
+      const picked = [...form.querySelectorAll(`[name="${CSS.escape(q.id)}"]:checked`)].map((i) => i.value);
+      const free = form.querySelector(`[data-free="${CSS.escape(q.id)}"]`).value.trim();
+      // One answer per single-choice question: what the user typed wins over a picked option.
+      const all = !free ? picked : q.multiSelect ? [...picked, free] : [free];
+      if (!all.length) throw new Error('모든 질문에 답을 고르거나 적어 주세요.');
+      result[q.id] = all;
+    }
+    await api('POST', `/api/rooms/${m.roomId}/cards/${encodeURIComponent(cardId)}`, { answer: result });
+  }) },
+  h('div', { class: 'card-head' }, `${josa(agentName(m.sender), '이', '가')} 물어봅니다`),
+  h('div', { class: 'card-body' }, questions.map((q) => h('div', { class: 'q-block' },
+    h('div', { class: 'card-title' }, q.text),
+    h('div', { class: 'q-options' }, (q.options ?? []).map((o) => h('label', { class: 'q-option' },
+      h('input', { type: q.multiSelect ? 'checkbox' : 'radio', name: q.id, value: o.label, onchange: () => { if (!q.multiSelect) form.querySelector(`[data-free="${CSS.escape(q.id)}"]`).value = ''; } }),
+      h('span', {}, o.label, o.description ? h('small', {}, o.description) : null)))),
+    h('input', { class: 'q-free', type: 'text', placeholder: q.options?.length ? '다른 답 직접 입력' : '답 입력', dataset: { free: q.id }, oninput: (e) => { if (!q.multiSelect && e.target.value.trim()) form.querySelectorAll(`[name="${CSS.escape(q.id)}"]`).forEach((i) => { i.checked = false; }); } })))),
+  h('div', { class: 'card-actions' }, h('button', { class: 'btn btn-primary btn-small', type: 'submit' }, '답 보내기')));
+  return form;
+}
+
+function messageNode(m, i, old) {
+  if (m.kind === 'system') return h('div', { class: 'notice', dataset: { seq: m.seq } }, h('span', {}, m.text));
+  const { first, last } = groupFlags(i);
+  const mine = m.sender === 'user';
+  let content;
+  if (m.kind === 'activity') content = workView(m, old?.querySelector('details')?.open ?? false);
+  else if (m.kind === 'approval') content = approvalView(m);
+  else if (m.kind === 'question') content = questionView(m);
+  else {
+    content = h('div', { class: `bubble md ${m.status === 'interrupted' || m.status === 'failed' ? 'stopped' : ''} ${m.status === 'streaming' ? 'caret' : ''}`, html: bubbleHtml(m) || (m.status === 'streaming' ? '' : '&nbsp;') });
+  }
+  return h('div', { class: `msg ${mine ? 'mine' : ''} ${first ? 'first' : ''} ${last ? 'last' : ''}`, dataset: { seq: m.seq } },
+    mine ? null : avatar(m.sender),
+    h('div', { class: 'msg-body' },
+      mine ? null : h('div', { class: 'msg-name', style: `color:${look(m.sender)[0]}` }, agentName(m.sender)),
+      h('div', { class: 'msg-row' }, content, h('span', { class: 'msg-time' }, timeOf(m.createdAt))),
+      m.status === 'interrupted' ? h('div', { class: 'bubble-note' }, '중간에 멈췄습니다') : null));
+}
+
+const nodeOf = (seq) => $(`#messages [data-seq="${seq}"]`);
+const nearBottom = () => { const el = $('#messages'); return !el || el.scrollHeight - el.scrollTop - el.clientHeight < 90; };
+function scrollDown(force) {
+  const el = $('#messages');
+  if (!el) return;
+  if (force || nearBottom()) { el.scrollTop = el.scrollHeight; $('#jump').hidden = true; }
+}
+
+function renderMessages() {
+  const el = $('#messages');
+  if (!el) return;
+  const nodes = [];
+  state.messages.forEach((m, i) => {
+    if (i === 0 || !sameDay(state.messages[i - 1].createdAt, m.createdAt)) nodes.push(h('div', { class: 'day' }, h('span', {}, dayOf(m.createdAt))));
+    nodes.push(messageNode(m, i));
+  });
+  fill(el, ...nodes);
+  el.scrollTop = el.scrollHeight;
+}
+/** Redraws one message (and its neighbours' grouping) without touching the rest of the list. */
+/** Updates only a message's place in its group. Rebuilding it would wipe a form the user is filling in. */
+function regroup(i, node = state.messages[i] && nodeOf(state.messages[i].seq)) {
+  if (!node?.classList.contains('msg')) return;
+  const { first, last } = groupFlags(i);
+  node.classList.toggle('first', first);
+  node.classList.toggle('last', last);
+}
+function refresh(i) {
+  for (const j of [i - 1, i, i + 1]) {
+    const m = state.messages[j];
+    const old = m && nodeOf(m.seq);
+    if (!old) continue;
+    if (j === i) old.replaceWith(messageNode(m, j, old));
+    else regroup(j, old);
+  }
+}
+
+function onMessageNew(m) {
+  const r = state.rooms.find((x) => x.id === m.roomId);
+  if (m.roomId !== state.current) return;
+  if (state.messages.some((x) => x.seq === m.seq)) return;
+  const stick = nearBottom() || m.sender === 'user';
+  const prev = state.messages.at(-1);
+  state.messages.push(m);
+  const el = $('#messages');
+  if (!prev || !sameDay(prev.createdAt, m.createdAt)) el.append(h('div', { class: 'day' }, h('span', {}, dayOf(m.createdAt))));
+  el.append(messageNode(m, state.messages.length - 1));
+  regroup(state.messages.length - 2);
+  if (stick) scrollDown(true); else $('#jump').hidden = false;
+  if (r && m.sender !== 'user') markRead();
+}
+function onMessageUpdate(m) {
+  if (m.roomId !== state.current) return;
+  const i = state.messages.findIndex((x) => x.seq === m.seq);
+  if (i < 0) return;
+  const stick = nearBottom();
+  state.messages[i] = m;
+  refresh(i);
+  if (stick) scrollDown(true);
+}
+function onMessageDelete({ roomId, seq }) {
+  if (roomId !== state.current) return;
+  const i = state.messages.findIndex((x) => x.seq === seq);
+  if (i < 0) return;
+  nodeOf(seq)?.remove();
+  state.messages.splice(i, 1);
+  regroup(i - 1);
+  regroup(i);
+}
+const pendingPaint = new Set();
+function onMessageDelta({ roomId, seq, text }) {
+  if (roomId !== state.current) return;
+  const m = state.messages.find((x) => x.seq === seq);
+  if (!m) return;
+  m.text += text;
+  if (pendingPaint.has(seq)) return;
+  pendingPaint.add(seq);
+  setTimeout(() => {
+    pendingPaint.delete(seq);
+    // Look the message up again: the finished text may have replaced it while this was waiting.
+    const now = state.messages.find((x) => x.seq === seq);
+    const bubble = nodeOf(seq)?.querySelector('.bubble');
+    if (!bubble || now?.status !== 'streaming') return;
+    const stick = nearBottom();
+    bubble.innerHTML = bubbleHtml(now);
+    if (stick) scrollDown(true);
+  }, 70);
+}
+
+let loadingOlder = false;
+async function onScroll() {
+  const el = $('#messages');
+  if (nearBottom()) $('#jump').hidden = true;
+  if (el.scrollTop > 80 || !state.hasMore || loadingOlder || !state.messages.length) return;
+  loadingOlder = true;
+  try {
+    const roomId = state.current;
+    const { messages } = await api('GET', `/api/rooms/${roomId}/messages?before=${state.messages[0].seq}&limit=80`);
+    if (roomId !== state.current) return;
+    state.hasMore = messages.length === 80;
+    const before = el.scrollHeight;
+    state.messages = [...messages, ...state.messages];
+    renderMessages();
+    el.scrollTop = el.scrollHeight - before;
+  } catch (e) { toast(e.message, 'error'); } finally { loadingOlder = false; }
+}
+
+let readTimer = null;
+function markRead() {
+  if (!state.current || document.hidden) return;
+  clearTimeout(readTimer);
+  const id = state.current;
+  readTimer = setTimeout(() => api('POST', `/api/rooms/${id}/read`).catch(() => {}), 400);
+}
+
+const drafts = new Map(); // room id -> text typed but not sent
+async function loadMessages(id) {
+  const { messages } = await api('GET', `/api/rooms/${id}/messages?limit=80`);
+  if (state.current !== id) return;
+  // Anything that arrived while loading is already on screen; the loaded history goes in front of it.
+  const loaded = new Set(messages.map((m) => m.seq));
+  state.messages = [...messages, ...state.messages.filter((m) => !loaded.has(m.seq))];
+  state.hasMore = messages.length === 80;
+  renderMessages();
+  markRead();
+}
+const openRoom = guard(async (id) => {
+  const typed = $('#input');
+  if (typed && state.current) drafts.set(state.current, typed.value);
+  state.current = id;
+  state.messages = [];
+  state.hasMore = false;
+  renderRooms();
+  renderMain(); // the message box belongs to the new room from this moment, so nothing typed can go to the wrong one
+  await loadMessages(id);
+});
+
+// ---------- composer ----------
+let mention = null; // { start, items, index }
+function onInput(e) {
+  const el = e.target;
+  el.style.height = 'auto';
+  el.style.height = `${Math.min(el.scrollHeight, 180)}px`;
+  $('#send').disabled = !el.value.trim();
+  const m = /(^|\s)@([^\s@]*)$/.exec(el.value.slice(0, el.selectionStart));
+  const r = room();
+  if (!m || !r) return closeMention();
+  const q = m[2].toLowerCase();
+  const items = [...r.members.map((id) => ({ id, name: agentName(id) })), ...(r.members.length > 1 ? [{ id: null, name: '모두' }] : [])].filter((x) => x.name.toLowerCase().startsWith(q));
+  if (!items.length) return closeMention();
+  mention = { start: el.selectionStart - m[2].length, items, index: 0 };
+  drawMention();
+}
+function drawMention() {
+  const menu = $('#mention-menu');
+  menu.hidden = false;
+  fill(menu, ...mention.items.map((x, i) => h('button', { type: 'button', role: 'option', 'aria-selected': String(i === mention.index), onmousedown: (e) => { e.preventDefault(); pickMention(i); } },
+    x.id ? avatar(x.id, { size: 'small' }) : h('span', { class: 'avatar small', style: '--c:var(--ink)' }, '모두'), x.name)));
+}
+function closeMention() { mention = null; const menu = $('#mention-menu'); if (menu) menu.hidden = true; }
+function pickMention(i) {
+  const el = $('#input');
+  const name = mention.items[i].name;
+  el.value = `${el.value.slice(0, mention.start)}${name} ${el.value.slice(el.selectionStart)}`;
+  const pos = mention.start + name.length + 1;
+  el.setSelectionRange(pos, pos);
+  closeMention();
+  el.focus();
+}
+function onKey(e) {
+  if (mention) {
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); mention.index = (mention.index + (e.key === 'ArrowDown' ? 1 : -1) + mention.items.length) % mention.items.length; return drawMention(); }
+    if (e.key === 'Enter' || e.key === 'Tab') { e.preventDefault(); return pickMention(mention.index); }
+    if (e.key === 'Escape') { e.preventDefault(); return closeMention(); }
+  }
+  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); sendMessage(); }
+}
+const sendMessage = guard(async () => {
+  const el = $('#input');
+  const text = el.value.trim();
+  const roomId = state.current;
+  if (!text || !roomId) return;
+  el.value = '';
+  drafts.delete(roomId);
+  el.style.height = 'auto';
+  $('#send').disabled = true;
+  closeMention();
+  try {
+    await api('POST', `/api/rooms/${roomId}/messages`, { text });
+  } catch (e) {
+    el.value = text; // nothing is lost when sending fails
+    $('#send').disabled = false;
+    throw e;
+  }
+});
+
+// ---------- drawer: members and room settings ----------
+function renderDrawer() {
+  const r = room();
+  const drawer = $('#drawer');
+  drawer.hidden = !r || !state.drawer;
+  if (drawer.hidden) return;
+  const others = state.agents.filter((a) => !r.members.includes(a.id));
+  const change = (body) => guard(() => api('PATCH', `/api/rooms/${r.id}`, body));
+  const nameInput = h('input', { class: 'input', value: r.name, maxlength: 60, 'aria-label': '대화방 이름', onkeydown: (e) => { if (e.key === 'Enter') e.target.blur(); }, onblur: (e) => { const v = e.target.value.trim(); if (v && v !== r.name) change({ name: v })(); else e.target.value = r.name; } });
+
+  fill(drawer, 
+    h('div', { class: 'drawer-head' }, h('h3', {}, '대화방 정보'), h('button', { class: 'icon-btn', type: 'button', 'aria-label': '닫기', onclick: () => { state.drawer = false; renderHead(); renderDrawer(); } }, icon('close'))),
+    h('div', { class: 'section' },
+      h('h4', {}, `멤버 ${r.members.length + 1}명`),
+      h('div', { class: 'person' }, h('span', { class: 'avatar', style: '--c:var(--ink)' }, '나'), h('div', { class: 'person-text' }, h('div', { class: 'person-name' }, '나'), h('div', { class: 'person-note' }, '방장'))),
+      r.members.map((id) => h('div', { class: 'person' }, avatar(id, { status: r.status[id] }),
+        h('div', { class: 'person-text' }, h('div', { class: 'person-name' }, agentName(id)), h('div', { class: 'person-note' }, STATUS_TEXT[r.status[id]] ?? (agentOf(id)?.version ? `버전 ${agentOf(id).version}` : ''))),
+        h('button', { class: 'btn btn-quiet btn-small', type: 'button', onclick: guard(() => api('DELETE', `/api/rooms/${r.id}/members/${id}`)) }, '내보내기')))),
+    others.length ? h('div', { class: 'section' },
+      h('h4', {}, '초대할 수 있는 AI'),
+      others.map((a) => h('div', { class: 'person' }, h('span', { class: `avatar ${a.installed ? '' : 'off'}`, style: `--c:${look(a.id)[0]}` }, look(a.id)[1]),
+        h('div', { class: 'person-text' }, h('div', { class: 'person-name' }, a.name), h('div', { class: 'person-note' }, agentNote(a))),
+        a.installed ? h('button', { class: 'btn btn-line btn-small', type: 'button', onclick: guard(() => api('POST', `/api/rooms/${r.id}/members`, { agentId: a.id })) }, '초대') : null))) : null,
+    h('div', { class: 'section' },
+      h('h4', {}, '대화방 이름'), nameInput),
+    h('div', { class: 'section' },
+      h('h4', {}, '작업 폴더'),
+      h('div', { class: 'path' }, r.cwd),
+      h('div', { class: 'row' },
+        h('button', { class: 'btn btn-line btn-small', type: 'button', onclick: guard(() => api('POST', `/api/rooms/${r.id}/open-folder`)) }, '폴더 열기'),
+        h('button', { class: 'btn btn-line btn-small', type: 'button', onclick: guard(async () => { const { path } = await api('POST', '/api/pick-folder'); if (path) await api('PATCH', `/api/rooms/${r.id}`, { cwd: path }); }) }, '다른 폴더로 바꾸기'))),
+    h('div', { class: 'section' },
+      h('h4', {}, 'AI가 할 수 있는 일'),
+      Object.entries(MODES).map(([mode, [title, text]]) => h('label', { class: 'choice' },
+        h('input', { type: 'radio', name: 'mode', value: mode, checked: r.permissionMode === mode, onchange: change({ permissionMode: mode }) }),
+        h('span', {}, h('strong', {}, title), h('small', {}, text))))),
+    h('div', { class: 'section' },
+      h('button', { class: 'btn btn-danger', type: 'button', style: 'width:100%', onclick: () => confirmDelete(r) }, '대화방 삭제')));
+}
+
+// ---------- modals ----------
+function modal(build) {
+  const close = () => { overlay.remove(); document.removeEventListener('keydown', onEsc); };
+  const onEsc = (e) => { if (e.key === 'Escape') close(); };
+  const overlay = h('div', { class: 'overlay', onmousedown: (e) => { if (e.target === overlay) close(); } });
+  overlay.append(build(close));
+  document.addEventListener('keydown', onEsc);
+  $('#modal-root').append(overlay);
+  overlay.querySelector('input, button')?.focus();
+  return close;
+}
+
+function confirmDelete(r) {
+  modal((close) => h('div', { class: 'modal', role: 'dialog', 'aria-modal': 'true' },
+    h('div', { class: 'modal-head' }, h('h3', {}, `"${r.name}" 대화방을 삭제할까요?`), h('p', {}, '대화 내용이 지워지고 되돌릴 수 없습니다. 작업 폴더의 파일은 그대로 남습니다.')),
+    h('div', { class: 'modal-foot' },
+      h('button', { class: 'btn btn-line', type: 'button', onclick: close }, '취소'),
+      h('button', { class: 'btn btn-danger', type: 'button', onclick: guard(async () => { await api('DELETE', `/api/rooms/${r.id}`); close(); }) }, '대화방 삭제'))));
+}
+
+function openNewRoom() {
+  let cwd = null;
+  modal((close) => {
+    const error = h('div', { class: 'form-error', role: 'alert' });
+    const name = h('input', { class: 'input', name: 'name', maxlength: 60, placeholder: '예: 가계부 앱 만들기' });
+    const folderText = h('div', { class: 'path', style: 'font-family:inherit;font-size:14px' }, '방 전용 새 폴더를 자동으로 만듭니다');
+    const form = h('form', { class: 'modal', role: 'dialog', 'aria-modal': 'true', onsubmit: async (e) => {
+      e.preventDefault();
+      const memberIds = [...form.querySelectorAll('[name="member"]:checked')].map((i) => i.value);
+      if (!memberIds.length) { error.textContent = '초대할 AI를 한 명 이상 골라 주세요.'; return; }
+      const submit = form.querySelector('[type="submit"]');
+      submit.disabled = true;
+      try {
+        const { room: made } = await api('POST', '/api/rooms', {
+          name: name.value.trim() || `${josa(memberIds.map(agentName).join(', '), '과', '와')} 대화`,
+          memberIds, cwd, permissionMode: form.querySelector('[name="newmode"]:checked').value,
+        });
+        close();
+        upsertRoom(made);
+        openRoom(made.id);
+      } catch (err) { error.textContent = err.message; submit.disabled = false; }
+    } },
+    h('div', { class: 'modal-head' }, h('h3', {}, '새 대화방'), h('p', {}, '함께 일할 AI를 고르세요. 멤버는 나중에 초대하거나 내보낼 수 있습니다.')),
+    h('div', { class: 'modal-body' },
+      h('div', { class: 'field' }, h('span', {}, '초대할 AI'),
+        h('div', { class: 'pick-grid' }, state.agents.map((a) => h('label', { class: `pick ${a.installed ? '' : 'off'}` },
+          h('input', { type: 'checkbox', name: 'member', value: a.id, disabled: !a.installed, checked: a.installed && a.kind !== 'cli' && a.kind !== 'fake' }),
+          h('span', { class: `avatar ${a.installed ? '' : 'off'}`, style: `--c:${look(a.id)[0]}` }, look(a.id)[1]),
+          h('span', { style: 'min-width:0' }, h('div', { class: 'person-name' }, a.name), h('div', { class: 'person-note' }, agentNote(a))),
+          a.installed ? h('span', { class: 'check' }) : null)))),
+      h('label', { class: 'field' }, h('span', {}, '대화방 이름'), name),
+      h('div', { class: 'field' }, h('span', {}, '작업 폴더'), folderText,
+        h('div', { class: 'row' }, h('button', { class: 'btn btn-line btn-small', type: 'button', onclick: guard(async () => { const { path } = await api('POST', '/api/pick-folder'); if (path) { cwd = path; folderText.textContent = path; folderText.style.cssText = ''; } }) }, '기존 폴더 고르기'))),
+      h('div', { class: 'field' }, h('span', {}, 'AI가 할 수 있는 일'),
+        Object.entries(MODES).map(([mode, [title, text]]) => h('label', { class: 'choice' },
+          h('input', { type: 'radio', name: 'newmode', value: mode, checked: mode === 'ask' }),
+          h('span', {}, h('strong', {}, title), h('small', {}, text))))),
+      error),
+    h('div', { class: 'modal-foot' },
+      h('button', { class: 'btn btn-line', type: 'button', onclick: close }, '취소'),
+      h('button', { class: 'btn btn-primary', type: 'submit' }, '대화방 만들기')));
+    return form;
+  });
+}
+
+// ---------- live updates ----------
+function upsertRoom(r) {
+  const i = state.rooms.findIndex((x) => x.id === r.id);
+  if (i >= 0) state.rooms[i] = r; else state.rooms.unshift(r);
+  state.rooms.sort((a, b) => (b.last?.at ?? b.createdAt) - (a.last?.at ?? a.createdAt));
+}
+async function loadState() {
+  const data = await api('GET', '/api/state');
+  state.agents = data.agents;
+  state.rooms = data.rooms;
+  if (state.current && !room()) state.current = null;
+  renderRooms();
+}
+
+function connect() {
+  const es = new EventSource(`/api/events?t=${encodeURIComponent(TOKEN)}`);
+  let opened = false;
+  let failures = 0;
+  es.onopen = async () => {
+    failures = 0;
+    if (opened) { await loadState().catch(() => {}); if (state.current) await loadMessages(state.current).catch(() => {}); } // caught up after a break
+    opened = true;
+  };
+  es.onerror = () => { if (++failures === 4) toast('모여톡과 연결이 끊겼습니다. 프로그램을 다시 실행해 주세요.', 'error'); };
+  const on = (type, fn) => es.addEventListener(type, (e) => fn(JSON.parse(e.data)));
+  on('agents', ({ agents }) => { state.agents = agents; renderRooms(); if (!state.current) renderMain(); else renderDrawer(); });
+  on('room.update', ({ room: r }) => {
+    const before = room();
+    upsertRoom(r);
+    renderRooms();
+    if (r.id === state.current) { renderHead(); renderTyping(); renderDrawer(); if (before && before.members.join() !== r.members.join()) renderMessages(); }
+  });
+  on('room.status', ({ roomId, status }) => {
+    const r = state.rooms.find((x) => x.id === roomId);
+    if (!r) return;
+    r.status = status;
+    renderRooms();
+    if (roomId === state.current) { renderHead(); renderTyping(); renderDrawer(); }
+  });
+  on('room.delete', ({ roomId }) => {
+    state.rooms = state.rooms.filter((x) => x.id !== roomId);
+    if (state.current === roomId) { state.current = null; state.drawer = false; renderMain(); }
+    renderRooms();
+  });
+  on('message.new', ({ message }) => onMessageNew(message));
+  on('message.update', ({ message }) => onMessageUpdate(message));
+  on('message.delta', onMessageDelta);
+  on('message.delete', onMessageDelete);
+}
+
+// ---------- start ----------
+$('#new-room').addEventListener('click', openNewRoom);
+$('#rescan').addEventListener('click', guard(async (e) => {
+  e.target.disabled = true;
+  try { const { agents } = await api('POST', '/api/agents/rescan'); toast(`AI ${agents.filter((a) => a.installed).length}개를 찾았습니다`); } finally { e.target.disabled = false; }
+}));
+document.addEventListener('visibilitychange', () => { if (!document.hidden) markRead(); });
+
+try {
+  await loadState();
+  renderMain();
+  connect();
+} catch (e) {
+  fill($('#main'), h('div', { class: 'welcome' }, h('div', { class: 'welcome-box' }, h('h2', {}, '모여톡을 시작하지 못했습니다'), h('p', {}, e.message))));
+}

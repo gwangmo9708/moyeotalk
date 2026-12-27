@@ -1,0 +1,374 @@
+import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { createInterface } from 'node:readline';
+import { detectProgram, findExecutable, launchSpec, terminateTree } from '../detect.js';
+import { isAdapterEvent, normalizeAnswers } from './contract.js';
+
+const approvalKinds = new Map([
+  ['item/commandExecution/requestApproval','command'],
+  ['item/fileChange/requestApproval','file'],
+  ['item/permissions/requestApproval','permission'],
+]);
+const decisions = new Map([['allow','accept'],['allowSession','acceptForSession'],['deny','decline']]);
+const json = value => value ? JSON.stringify(value,null,2) : '';
+const clip = value => value.length > 16000 ? value.slice(0,16000)+'\n… (일부 생략)' : value;
+
+// Display only. Never evaluate a shell string or remove unfamiliar flags / trailing commands.
+function displayCommand(command = '') {
+  const match = command.match(/^\s*(?:"([^"]+)"|'([^']+)'|(\S+))\s+(?:(?:-NoProfile|-NonInteractive|-NoLogo)\s+)*-(?:Command|c)\s+([\s\S]+)$/i);
+  if (!match) return command;
+  const exe = (match[1] ?? match[2] ?? match[3]).replace(/[\\/]+/g,'/');
+  if (!/^(?:(?:[a-z]:\/windows\/(?:system32|syswow64)\/windowspowershell\/v1\.0\/)?powershell|(?:[a-z]:\/program files\/powershell\/[\d.]+\/)?pwsh)(?:\.exe)?$/i.test(exe))
+    return command;
+  const body = match[4];
+  // Windows app-server quotes both argv entries, doubling Windows path separators.
+  // Only decode this known representation; a raw C:\temp must keep its backslash.
+  if (match[1]?.includes('\\\\') && body.startsWith('"')) {
+    try { return JSON.parse(body); } catch { return body; }
+  }
+  // Codex can join shell arguments with POSIX-style single quote boundaries.
+  if (/^'(?:[^']|'\\''|'"'"')*'$/.test(body)) return body.slice(1,-1).replace(/'\\''|'"'"'/g,"'");
+  if (/^"(?:[^"\\]|\\[\s\S])*"$/.test(body)) return body.slice(1,-1).replace(/\\"/g,'"');
+  return body;
+}
+
+function describe(item) {
+  switch (item.type) {
+    case 'commandExecution': return {kind:'command',title:'명령 실행',detail:displayCommand(item.command ?? '')};
+    case 'fileChange': return {kind:'file',title:'파일 변경',detail:clip(json(item.changes))};
+    case 'mcpToolCall': return {kind:'tool',title:item.server+' · '+item.tool};
+    case 'dynamicToolCall': return {kind:'tool',title:item.tool || '도구 호출'};
+    case 'webSearch': return {kind:'tool',title:'웹 검색',detail:item.query ?? ''};
+    case 'reasoning': return {kind:'thinking',title:'생각 중'};
+  }
+}
+
+// One transport per member. Provider request IDs are scoped to the connection,
+// while room cards use UUIDs and cannot be replayed after a reconnect.
+class CodexSession {
+  pending = new Map();
+  cards = new Map();
+  items = new Map();
+  seq = 0;
+  stopped = false;
+
+  constructor(opts, runtime) {
+    this.opts = opts;
+    this.runtime = runtime;
+    this.thread = opts.resumeId;
+    this.emit = event => {
+      try { opts.onEvent(event); }
+      catch {
+        // Never wait indefinitely on a card that the room failed to display.
+        if (event.type === 'approval') this.answer(event.id,'deny','agent');
+        if (event.type === 'question') {
+          const card = this.cards.get(event.id);
+          this.cards.delete(event.id);
+          if (card) this.rejectRequest(card.rpc,'질문을 대화방에 전달하지 못했습니다.');
+        }
+      }
+    };
+  }
+
+  watchIdle() {
+    const turn = this.turn;
+    clearTimeout(this.idleTimer);
+    if (!turn?.id || turn.cancelling || this.cards.size) return;
+    this.idleTimer = setTimeout(()=>{
+      if (this.turn === turn && !turn.cancelling && !this.cards.size)
+        this.emit({type:'error',fatal:false,message:'Codex에서 한동안 응답이 없습니다. 더 기다리거나 멈추기를 눌러 주세요.'});
+    },this.runtime.idleMs);
+    this.idleTimer.unref();
+  }
+
+  warnMalformed() {
+    if (!this.turn || this.turn.warned) return;
+    this.turn.warned = true;
+    this.emit({type:'error',fatal:false,message:'Codex 응답의 일부를 읽지 못했습니다. 다음 응답을 기다립니다.'});
+  }
+
+  write(packet) {
+    if (!this.child?.stdin.writable) throw Error('Codex 연결이 종료되었습니다.');
+    this.child.stdin.write(JSON.stringify(packet)+'\n');
+  }
+
+  rpc(method, params, timeout=45000) {
+    const id = ++this.seq;
+    const job = Promise.withResolvers();
+    const timer = setTimeout(()=>job.reject(Error(method+' 응답 시간 초과')),timeout);
+    this.pending.set(id,job);
+    try { this.write({method,id,params}); }
+    catch (error) { job.reject(error); }
+    return job.promise.finally(()=>{ clearTimeout(timer); this.pending.delete(id); });
+  }
+
+  disconnect(error = Error('Codex 연결이 종료되었습니다.')) {
+    const child = this.child;
+    this.child = null;
+    for (const job of this.pending.values()) job.reject(error);
+    this.pending.clear();
+    if (child) this.closing = terminateTree(child).finally(()=>{
+      child.stdin.destroy();
+      child.stdout.destroy();
+      child.stderr.destroy();
+    });
+    if (this.turn) this.finish(this.turn.cancelling ? 'interrupted' : 'failed', error.message);
+    return this.closing;
+  }
+
+  async connect() {
+    const {cwd,permissionMode,instructions} = this.opts;
+    const file = this.runtime.executable ?? findExecutable('codex');
+    const spec = launchSpec(file,['app-server','--listen','stdio://']);
+    const child = this.runtime.spawn(spec.command,spec.args,{
+      cwd, windowsHide:true, shell:false, stdio:['pipe','pipe','pipe'],
+    });
+    this.child = child;
+    let stderr = '';
+    const fail = err => { if (this.child === child) this.disconnect(err); };
+    child.stderr.setEncoding('utf8').on('data',chunk=>{stderr=(stderr+chunk).slice(-1200);});
+    child.on('error',fail);
+    child.stdin.on('error',fail);
+    child.stdout.on('error',fail);
+    child.once('close',code=>fail(Error(stderr.trim() || 'Codex 프로세스 종료 ('+code+')')));
+    const lines = createInterface({input:child.stdout, crlfDelay:Infinity});
+    lines.on('error',fail);
+    lines.on('line',line=>{
+      if (this.child !== child || !line.trim()) return;
+      let packet;
+      try {
+        packet = JSON.parse(line);
+        if (!packet || typeof packet !== 'object' || Array.isArray(packet)) return this.warnMalformed();
+        this.receive(packet);
+      } catch {
+        this.warnMalformed();
+        // A malformed server request needs a reply or the provider may wait forever.
+        if (packet?.method && packet.id != null && child.stdin.writable)
+          this.rejectRequest(packet.id,'Codex 요청 형식을 확인할 수 없습니다.');
+      }
+    });
+    await this.rpc('initialize',{clientInfo:{name:'moyeotalk',title:'모여톡',version:'0.1.0'}});
+    if (this.child !== child) return;
+    this.write({method:'initialized'});
+    const automatic = permissionMode === 'auto';
+    const result = await this.rpc(this.thread ? 'thread/resume' : 'thread/start',{
+      threadId:this.thread || undefined, cwd, developerInstructions:instructions || undefined,
+      sandbox:automatic ? 'workspace-write' : 'read-only',
+      approvalPolicy:permissionMode === 'readonly' ? 'untrusted' : 'on-request',
+      approvalsReviewer:'user',
+      config:{
+        'sandbox_workspace_write.network_access':false,
+        'sandbox_workspace_write.writable_roots':[],
+        'sandbox_workspace_write.exclude_tmpdir_env_var':true,
+        'sandbox_workspace_write.exclude_slash_tmp':true,
+        web_search:'disabled',
+      },
+    });
+    if (this.child !== child) return;
+    if (!result?.thread?.id || (this.thread && result.thread.id !== this.thread))
+      throw Error('Codex 스레드를 확인하지 못했습니다.');
+    this.thread = result.thread.id;
+    this.emit({type:'session',resumeId:this.thread});
+  }
+
+  async send(text) {
+    if (this.stopped || this.turn)
+      return this.emit({type:'done',status:'failed',error:'세션을 사용할 수 없습니다.'});
+    if (!['readonly','ask','auto'].includes(this.opts.permissionMode))
+      return this.emit({type:'done',status:'failed',error:'알 수 없는 권한 설정입니다.'});
+    const turn = this.turn = Promise.withResolvers();
+    try {
+      if (this.closing) {
+        await this.closing;
+        if (this.turn !== turn) return;
+        this.closing = null;
+      }
+      if (!this.child) await this.connect();
+      if (this.turn !== turn) return;
+      const result = await this.rpc('turn/start',{threadId:this.thread,input:[{type:'text',text}]});
+      if (this.turn !== turn) return;
+      if (!result?.turn?.id) throw Error('Codex 턴 ID가 없습니다.');
+      turn.id = result.turn.id;
+      this.watchIdle();
+      await turn.promise;
+    } catch (error) {
+      if (this.turn === turn) await this.disconnect(error);
+    }
+  }
+
+  finish(status, error) {
+    const turn = this.turn;
+    if (!turn) return;
+    clearTimeout(this.idleTimer);
+    this.turn = null;
+    for (const id of this.cards.keys()) this.discard(id);
+    this.items.clear();
+    this.emit(status === 'failed' ? {type:'done',status,error:error || 'Codex 작업 실패'} : {type:'done',status});
+    turn.resolve();
+  }
+
+  receive({method,id,params:p={},result,error}) {
+    // Server requests and replies can have the same numeric id.
+    if (!method) {
+      const rpc = this.pending.get(id);
+      if (!rpc || (!error && result === undefined)) return this.warnMalformed();
+      if (error) rpc.reject(Error(error.message || 'Codex 요청 실패'));
+      else rpc.resolve(result);
+      return;
+    }
+    const turn = this.turn;
+    const incomingTurn = p.turnId ?? p.turn?.id;
+    const stale = !turn || (p.threadId && p.threadId !== this.thread) ||
+      (turn.id && incomingTurn && incomingTurn !== turn.id);
+    if (id != null) {
+      if (stale || turn.cancelling) return this.rejectRequest(id,'만료된 요청');
+      this.request(method,id,p);
+      return this.watchIdle();
+    }
+    if (stale) return;
+    switch (method) {
+      case 'turn/started':
+        if (!p.turn?.id) return this.warnMalformed();
+        turn.id = p.turn.id;
+        break;
+      case 'item/agentMessage/delta':
+        if (typeof p.delta !== 'string') return this.warnMalformed();
+        this.emit({type:'delta',text:p.delta});
+        break;
+      case 'item/started': case 'item/completed': {
+        const item = p.item;
+        if (!item?.id || typeof item.type !== 'string') return this.warnMalformed();
+        const start = method === 'item/started';
+        if (item.type === 'agentMessage' && !start && typeof item.text === 'string' && item.text)
+          this.emit({type:'message',text:item.text});
+        const info = describe(item);
+        if (!info) break;
+        if (start) this.items.set(item.id,item);
+        else this.items.delete(item.id);
+        const failed = ['failed','declined','cancelled'].includes(item.status) || item.success === false;
+        this.emit({type:'activity',id:item.id,...info,status:start ? 'started' : failed ? 'failed' : 'completed'});
+        break;
+      }
+      case 'serverRequest/resolved':
+        for (const [key,card] of this.cards) if (card.rpc === p.requestId) this.discard(key);
+        break;
+      case 'error':
+        if (!p.willRetry) turn.error = p.error?.message;
+        this.emit({type:'error',message:p.error?.message || 'Codex 오류',fatal:!p.willRetry});
+        break;
+      case 'turn/completed': {
+        const status = p.turn?.status;
+        if (!p.turn?.id || !['completed','interrupted','failed'].includes(status)) return this.warnMalformed();
+        this.finish(status,p.turn.error?.message ?? turn.error);
+        break;
+      }
+    }
+    this.watchIdle();
+  }
+
+  rejectRequest(id,message) {
+    this.write({id,error:{code:-32601,message}});
+  }
+
+  request(method,rpc,p) {
+    const id = randomUUID();
+    if (method === 'item/tool/requestUserInput') {
+      const questions = (p.questions ?? []).map(q=>({
+        id:q.id,text:q.question,options:q.options?.map(o=>({label:o.label,description:o.description ?? undefined})),
+      }));
+      const event = {type:'question',id,questions};
+      if (!isAdapterEvent(event) || p.questions.some(q=>q.isSecret))
+        return this.rejectRequest(rpc,'지원하지 않는 질문 형식입니다.');
+      this.cards.set(id,{rpc,questions});
+      return this.emit(event);
+    }
+    const kind = approvalKinds.get(method);
+    if (!kind) return this.rejectRequest(rpc,'지원하지 않는 Codex 요청입니다.');
+    const item = this.items.get(p.itemId);
+    const network = p.networkApprovalContext;
+    const title = network ? '네트워크 접근' :
+      {command:'명령 실행',file:'파일 변경',permission:'추가 권한 요청'}[kind];
+    const cwd = p.cwd ?? item?.cwd;
+    const detail = [p.reason?.trim().replace(/\s*[\r\n]+\s*/g,' '),
+      displayCommand(p.command ?? item?.command ?? ''),
+      cwd && cwd !== this.opts.cwd && '작업 폴더: '+cwd, p.grantRoot,
+      json(network),json(item?.changes),json(p.permissions),json(p.additionalPermissions)].filter(Boolean).join('\n\n');
+    const allowed = p.availableDecisions ?? ['accept','acceptForSession','decline'];
+    const canAllowSession = p.kind !== 'humanCommand' && allowed.includes('acceptForSession');
+    this.cards.set(id,{rpc,kind,canAllowSession,permissions:p.permissions});
+    if (this.opts.permissionMode === 'readonly' || !allowed.includes('accept') ||
+        (kind === 'permission' && !p.permissions))
+      return this.answer(id,'deny','auto');
+    this.emit({type:'approval',id,kind,title,detail:detail || title,canAllowSession});
+  }
+
+  discard(id) {
+    const card = this.cards.get(id);
+    this.cards.delete(id);
+    if (card.kind) this.emit({type:'approvalResolved',id,decision:'deny',by:'agent'});
+  }
+
+  answer(id,decision,by) {
+    const card = this.cards.get(id);
+    if (!card?.kind || !this.child?.stdin.writable || !decisions.has(decision) ||
+        (decision === 'allowSession' && !card.canAllowSession)) return false;
+    // Codex 0.172 accepts decline even when availableDecisions omits it.
+    // It rejects this tool call and lets the model respond. Cancel aborts the entire turn.
+    const result = card.kind === 'permission'
+      ? {permissions:decision === 'deny' ? {} : card.permissions,scope:decision === 'allowSession' ? 'session' : 'turn'}
+      : {decision:decisions.get(decision)};
+    this.cards.delete(id);
+    this.write({id:card.rpc,result});
+    this.emit({type:'approvalResolved',id,decision,by});
+    this.watchIdle();
+    return true;
+  }
+
+  respondApproval(id,decision) { return this.answer(id,decision,'user'); }
+
+  respondQuestion(id,answers) {
+    const card = this.cards.get(id);
+    if (!card?.questions || !this.child?.stdin.writable) return false;
+    const values = normalizeAnswers(card.questions,answers);
+    if (!values) return false;
+    this.cards.delete(id);
+    const result = {answers:Object.fromEntries(Object.entries(values).map(([k,v])=>[k,{answers:v}]))};
+    this.write({id:card.rpc,result});
+    this.watchIdle();
+    return true;
+  }
+
+  async interrupt() {
+    const turn = this.turn;
+    if (!turn) return;
+    if (turn.cancelling) return turn.promise;
+    turn.cancelling = true;
+    clearTimeout(this.idleTimer);
+    for (const id of this.cards.keys()) this.discard(id);
+    if (!turn.id) return this.disconnect();
+    const fallback = setTimeout(()=>{ if (this.turn === turn) this.disconnect(); },5000);
+    try {
+      await this.rpc('turn/interrupt',{threadId:this.thread,turnId:turn.id},5000);
+      await turn.promise;
+    } catch (err) {
+      if (this.turn === turn) this.disconnect(err);
+    } finally { clearTimeout(fallback); }
+  }
+
+  async stop() {
+    this.stopped = true;
+    await this.interrupt();
+    await this.disconnect();
+  }
+}
+
+export function createCodexAdapter({executable, spawn:launch=spawn, idleMs=600000}={}) {
+  return {
+    id:'codex',name:'Codex',kind:'codex',
+    capabilities:{approvals:true,questions:true,resume:true,streaming:true},
+    detect:()=>detectProgram('codex',executable ?? findExecutable('codex')),
+    createSession:opts=>new CodexSession(opts,{executable,spawn:launch,idleMs}),
+  };
+}
+
+export default createCodexAdapter();
