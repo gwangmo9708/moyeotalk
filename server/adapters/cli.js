@@ -6,7 +6,7 @@ export function createCliAdapter({id, name, executable, args=[], env={}, timeout
   const locate = () => executable || findExecutable(id);
   return {
     id, name, kind:'cli',
-    capabilities:{approvals:false, questions:false, resume:false, streaming:false},
+    capabilities:{approvals:false, questions:false, resume:false, streaming:false, models:false, usage:false},
     async detect() {
       const info = await detectProgram(id, locate());
       if (info.installed) info.note = [info.note,'방의 승인·권한 제어 미지원 · CLI 자체 설정 적용'].filter(Boolean).join(' · ');

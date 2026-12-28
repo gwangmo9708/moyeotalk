@@ -10,6 +10,7 @@ import { openDb } from './db.js';
 import { detectAll } from './detect.js';
 import { createHub } from './hub.js';
 import { openLogin, setupFor } from './setup.js';
+import { createUsageService } from './usage.js';
 import { getAdapters } from './adapters/index.js';
 
 const config = loadConfig();
@@ -82,15 +83,24 @@ process.on('exit', releaseLock);
 
 const db = openDb(config.db);
 const adapters = getAdapters({ fakeAgents: config.fakeAgents });
-const hub = createHub({ db, config, adapters, log });
+// How much of each AI's plan is left, and which models it offers. Read again whenever an AI finishes a turn.
+let usage = null;
+const hub = createHub({ db, config, adapters, log, onTurnEnd: (agentId) => { usage?.refresh(agentId, { force: true }).catch(() => {}); } });
 const token = randomBytes(24).toString('hex');
 // Each AI carries its own "what to do next" guide, so the window can walk a newcomer through install and sign-in.
 const rescan = async () => {
   const found = (await detectAll(adapters)).map((a) => ({ ...a, setup: setupFor(a) }));
   hub.setAgents(found);
+  usage?.refresh().catch(() => {}); // an AI that has just been signed in shows its allowance without waiting for a turn
   return found;
 };
-const app = createApp({ hub, config, token, rescan, openLogin, log });
+usage = createUsageService({
+  adapters,
+  ready: (agentId) => hub.agents().find((a) => a.id === agentId)?.setup?.step === 'ready',
+  onChange: (snapshot) => app.broadcast('usage', { usage: snapshot }),
+  log,
+});
+const app = createApp({ hub, config, token, rescan, openLogin, usage, log });
 
 let closing = false;
 async function shutdown(reason) {

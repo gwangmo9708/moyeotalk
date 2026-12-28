@@ -18,12 +18,12 @@ const echo = {
   }),
 };
 
-async function start({ agents = [{ id: 'echo', name: 'Echo', installed: true }], browse, openLogin } = {}) {
+async function start({ agents = [{ id: 'echo', name: 'Echo', installed: true }], browse, openLogin, usage } = {}) {
   const rooms = fs.mkdtempSync(path.join(os.tmpdir(), 'moyeotalk-app-'));
   const db = openDb(':memory:');
   const hub = createHub({ db, config: { rooms, maxAutoTurns: 8 }, adapters: [echo] });
   hub.setAgents(agents);
-  const app = createApp({ hub, config: { dataDir: rooms, maxAutoTurns: 8 }, token: TOKEN, rescan: async () => hub.agents(), choose: async () => null, browse, openLogin });
+  const app = createApp({ hub, config: { dataDir: rooms, maxAutoTurns: 8 }, token: TOKEN, rescan: async () => hub.agents(), choose: async () => null, browse, openLogin, usage });
   await new Promise((resolve) => app.server.listen(0, '127.0.0.1', resolve));
   const { port } = app.server.address();
   /** One HTTP request with full control over the headers (fetch cannot set Host). */
@@ -137,5 +137,46 @@ test('setup help that fails says why, in words the person can act on', async () 
   const login = await s.call('POST', '/api/agents/broken/login');
   assert.equal(login.status, 400);
   assert.equal(login.json.error, '로그인 프로그램을 찾지 못했습니다.');
+  await s.stop();
+});
+
+test('models and usage: only what the AI itself offers can be chosen', async () => {
+  const list = { models: [
+    { id: 'big', name: 'Big 2', description: '', isDefault: true, efforts: [{ id: 'low', description: '' }, { id: 'high', description: '' }], defaultEffort: 'low' },
+    { id: 'small', name: 'Small 2', description: '', isDefault: false, efforts: [], defaultEffort: null },
+  ] };
+  const reading = { echo: { available: true, plan: 'pro', windows: [{ id: 'five_hour', label: '5시간 한도', usedPercent: 40, resetsAt: 1_800_000_000_000 }], checkedAt: 1 } };
+  let forced = 0;
+  let fail = false;
+  const s = await start({ usage: {
+    snapshot: () => reading,
+    refresh: async (id, opts) => { if (opts?.force) forced += 1; return reading; },
+    models: async (id) => (fail ? { models: [], reason: '읽지 못함' } : list),
+  } });
+  assert.deepEqual((await s.call('GET', '/api/agents/echo/models')).json, list);
+  assert.equal((await s.call('GET', '/api/agents/nobody/models')).status, 404);
+  assert.deepEqual((await s.call('GET', '/api/usage')).json.usage, reading);
+  assert.deepEqual((await s.call('POST', '/api/usage/refresh')).json.usage, reading);
+  assert.equal(forced, 1, 'asking by hand reads again even if the last reading is recent');
+  assert.equal((await s.call('GET', '/api/usage', { auth: false })).status, 401);
+
+  const { room } = (await s.call('POST', '/api/rooms', { body: { name: '모델', memberIds: ['echo'] } })).json;
+  const set = (body) => s.call('PATCH', `/api/rooms/${room.id}/members/echo`, { body });
+  const ok = await set({ model: 'big', effort: 'high' });
+  assert.equal(ok.status, 200);
+  assert.deepEqual(ok.json.room.settings.echo, { model: 'big', effort: 'high' });
+  const { messages } = (await s.call('GET', `/api/rooms/${room.id}/messages`)).json;
+  assert.match(messages.at(-1).text, /모델은 Big 2, 추론 강도는 높음/, 'the room is told in names, not ids');
+
+  assert.match((await set({ model: 'huge' })).json.error, /고를 수 없는 모델/);
+  assert.match((await set({ model: 'small', effort: 'high' })).json.error, /고를 수 없는 추론 강도/, 'an effort the model does not offer');
+  assert.equal((await set({ effort: 'high' })).status, 200, 'effort alone goes with the usual model');
+  assert.match((await set({ effort: 'max' })).json.error, /추론 강도/);
+  assert.deepEqual((await set({})).json.room.settings.echo, { model: null, effort: null }, 'empty means back to the AI\'s own setting');
+  assert.equal((await s.call('PATCH', `/api/rooms/${room.id}/members/ghost`, { body: {} })).status, 400);
+
+  fail = true;
+  assert.match((await set({ model: 'big' })).json.error, /모델 목록을 불러오지 못해/);
+  assert.equal((await set({})).status, 200, 'going back to the default needs no list');
   await s.stop();
 });

@@ -42,14 +42,19 @@ export function openInBrowser(url) {
   });
 }
 
-export function createApp({ hub, config, token, rescan, choose = pickFolder, browse = openInBrowser, openLogin = async () => {}, log = () => {} }) {
+const EFFORT_NAMES = { none: '없음', minimal: '최소', low: '낮음', medium: '보통', high: '높음', xhigh: '매우 높음', max: '최대', ultra: '울트라' };
+/** Stands in when nothing can report models or usage (tests, or a build without that part). */
+const NO_USAGE = { snapshot: () => ({}), refresh: async () => ({}), models: async () => ({ models: [] }) };
+
+export function createApp({ hub, config, token, rescan, choose = pickFolder, browse = openInBrowser, openLogin = async () => {}, usage = NO_USAGE, log = () => {} }) {
   const clients = new Set();
   let lastClientAt = Date.now();
 
-  hub.subscribe((type, payload) => {
+  const broadcast = (type, payload) => {
     const frame = `event: ${type}\ndata: ${JSON.stringify(payload)}\n\n`;
     for (const res of clients) res.write(frame);
-  });
+  };
+  hub.subscribe(broadcast);
 
   const sameToken = (value) => {
     const a = Buffer.from(String(value ?? ''));
@@ -122,6 +127,30 @@ export function createApp({ hub, config, token, rescan, choose = pickFolder, bro
       }
       return {};
     }],
+    ['GET', /^\/api\/agents\/([\w-]+)\/models$/, async (m) => {
+      if (!hub.agents().some((a) => a.id === m[1])) throw new HttpError(404, '그런 AI를 찾지 못했습니다.');
+      return usage.models(m[1]);
+    }],
+    ['GET', /^\/api\/usage$/, () => ({ usage: usage.snapshot() })],
+    ['POST', /^\/api\/usage\/refresh$/, async () => ({ usage: await usage.refresh(undefined, { force: true }) })],
+    ['PATCH', /^\/api\/rooms\/([\w-]+)\/members\/([\w-]+)$/, async (m, body) => {
+      // Only values from the AI's own list are accepted, so a room can never be left asking for a model that does not exist.
+      const model = body.model || null;
+      const effort = body.effort || null;
+      let modelName;
+      if (model || effort) {
+        const { models } = await usage.models(m[2]);
+        if (!models?.length) throw new UserError('모델 목록을 불러오지 못해 지금은 바꿀 수 없습니다. 잠시 뒤 다시 시도해 주세요.');
+        const picked = model ? models.find((x) => x.id === model) : models.find((x) => x.isDefault);
+        if (model && !picked) throw new UserError('이 AI에서 고를 수 없는 모델입니다.');
+        modelName = picked?.name;
+        // With no model chosen the AI's usual one applies; if we cannot tell which that is, any effort some model offers is allowed.
+        const offered = picked ? picked.efforts : models.flatMap((x) => x.efforts);
+        if (effort && !offered.some((e) => e.id === effort)) throw new UserError('이 모델에서 고를 수 없는 추론 강도입니다.');
+      }
+      hub.setMemberModel(m[1], m[2], { model, effort }, { modelName, effortName: EFFORT_NAMES[effort] });
+      return { room: hub.room(m[1]) };
+    }],
     ['POST', /^\/api\/pick-folder$/, async () => ({ path: await choose() })],
     ['POST', /^\/api\/rooms$/, (m, body) => ({ room: hub.createRoom(body) })],
     ['PATCH', /^\/api\/rooms\/([\w-]+)$/, (m, body) => ({ room: hub.updateRoom(m[1], body) })],
@@ -193,6 +222,7 @@ export function createApp({ hub, config, token, rescan, choose = pickFolder, bro
 
   return {
     server,
+    broadcast,
     clientCount: () => clients.size,
     lastClientAt: () => lastClientAt,
     close() {

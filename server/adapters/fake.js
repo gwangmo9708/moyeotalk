@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { normalizeAnswers } from './contract.js';
 
-function createSession({onEvent:emit, permissionMode='ask', resumeId}) {
+function createSession({onEvent:emit, permissionMode='ask', resumeId, model, effort}) {
   let active, prompt, stopped = false, remembered = false;
   const sessionId = resumeId || randomUUID();
   function respondApproval(id, decision, by='user') {
@@ -48,7 +48,8 @@ function createSession({onEvent:emit, permissionMode='ask', resumeId}) {
       const delay = text.match(/^\/delay\s+(\d+)\s*([\s\S]*)$/);
       const handoff = text.match(/^\/handoff\s+@?(\S+)\s+(.+)$/);
       let reply = '모여톡 데모 응답 · ' + text;
-      if (text.startsWith('/approve')) reply = await ask('approval');
+      if (text.trim() === '/model') reply = '모델: ' + (model || 'AI 기본 설정') + ' · 추론 강도: ' + (effort || 'AI 기본 설정');
+      else if (text.startsWith('/approve')) reply = await ask('approval');
       else if (text.startsWith('/question')) reply = await ask('question');
       else if (handoff) reply = '다음 작업을 부탁합니다.\n@'+handoff[1]+' 전달: '+handoff[2];
       else if (delay) {
@@ -89,7 +90,23 @@ function createSession({onEvent:emit, permissionMode='ask', resumeId}) {
 
 export default {
   id:'fake', name:'데모 AI', kind:'fake',
-  capabilities:{approvals:true, questions:true, resume:true, streaming:true},
+  capabilities:{approvals:true, questions:true, resume:true, streaming:true, models:true, usage:true},
+  async listModels() {
+    return {models:[
+      {id:'demo-fast',name:'데모 빠른 답변',description:'짧은 질문에 답합니다.',isDefault:true,efforts:[],defaultEffort:null},
+      {id:'demo-reason',name:'데모 깊은 생각',description:'추론 강도를 선택할 수 있습니다.',isDefault:false,
+        efforts:[{id:'low',description:'빠르게 답합니다.'},{id:'medium',description:'균형 있게 검토합니다.'},
+          {id:'high',description:'더 자세히 검토합니다.'}],defaultEffort:'medium'},
+    ]};
+  },
+  async readUsage() {
+    const hour = 3600000, now = Date.now();
+    const reset = hours => (Math.floor(now/(hours*hour))+1)*hours*hour;
+    return {available:true,plan:'데모',windows:[
+      {id:'primary',label:'5시간 한도',usedPercent:38,resetsAt:reset(5)},
+      {id:'secondary',label:'주간 한도',usedPercent:72,resetsAt:reset(168)},
+    ]};
+  },
   async detect() { return {installed:true, version:'1.0', path:null, loggedIn:null, note:'데모 전용'}; },
   createSession,
 };

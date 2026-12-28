@@ -116,8 +116,22 @@ class CodexSession {
     return this.closing;
   }
 
-  async connect() {
-    const {cwd,permissionMode,instructions} = this.opts;
+  async closeLookup() {
+    // No thread or tool children. The app-server can exit on EOF without a Windows taskkill.
+    const child = this.child;
+    if (child?.pid && child.stdin.writable) {
+      await new Promise(resolve=>{
+        const done = () => { clearTimeout(timer); child.off('close',done); resolve(); };
+        const timer = setTimeout(done,500);
+        child.once('close',done);
+        child.stdin.end();
+      });
+    }
+    await this.disconnect();
+  }
+
+  async initialize() {
+    const {cwd} = this.opts;
     const file = this.runtime.executable ?? findExecutable('codex');
     const spec = launchSpec(file,['app-server','--listen','stdio://']);
     const child = this.runtime.spawn(spec.command,spec.args,{
@@ -147,12 +161,19 @@ class CodexSession {
           this.rejectRequest(packet.id,'Codex 요청 형식을 확인할 수 없습니다.');
       }
     });
-    await this.rpc('initialize',{clientInfo:{name:'moyeotalk',title:'모여톡',version:'0.1.0'}});
-    if (this.child !== child) return;
+    await this.rpc('initialize',{clientInfo:{name:'moyeotalk',title:'모여톡',version:'0.1.0'}},this.runtime.timeout);
+    if (this.child !== child) throw Error('Codex 연결이 종료되었습니다.');
     this.write({method:'initialized'});
+    return child;
+  }
+
+  async connect() {
+    const {cwd,permissionMode,instructions,model} = this.opts;
+    const child = await this.initialize();
+    if (this.child !== child) return;
     const automatic = permissionMode === 'auto';
     const result = await this.rpc(this.thread ? 'thread/resume' : 'thread/start',{
-      threadId:this.thread || undefined, cwd, developerInstructions:instructions || undefined,
+      threadId:this.thread || undefined, cwd, developerInstructions:instructions || undefined, model:model || undefined,
       sandbox:automatic ? 'workspace-write' : 'read-only',
       approvalPolicy:permissionMode === 'readonly' ? 'untrusted' : 'on-request',
       approvalsReviewer:'user',
@@ -185,7 +206,10 @@ class CodexSession {
       }
       if (!this.child) await this.connect();
       if (this.turn !== turn) return;
-      const result = await this.rpc('turn/start',{threadId:this.thread,input:[{type:'text',text}]});
+      const result = await this.rpc('turn/start',{
+        threadId:this.thread,input:[{type:'text',text}],
+        model:this.opts.model || undefined, effort:this.opts.effort || undefined,
+      });
       if (this.turn !== turn) return;
       if (!result?.turn?.id) throw Error('Codex 턴 ID가 없습니다.');
       turn.id = result.turn.id;
@@ -362,10 +386,101 @@ class CodexSession {
   }
 }
 
-export function createCodexAdapter({executable, spawn:launch=spawn, idleMs=600000}={}) {
+const validString = value => typeof value === 'string' && value.trim().length > 0;
+const description = value => validString(value) ? value : '';
+
+async function fetchModels(rpc) {
+  const models = new Map(), cursors = new Set();
+  let cursor;
+  do {
+    const page = await rpc('model/list',{includeHidden:false,cursor});
+    if (!Array.isArray(page?.data)) throw Error('invalid model list');
+    for (const m of page.data) {
+      const id = validString(m?.model) ? m.model : m?.id;
+      if (m?.hidden || !validString(id) || models.has(id)) continue;
+      const efforts = (Array.isArray(m.supportedReasoningEfforts) ? m.supportedReasoningEfforts : [])
+        .filter(e=>validString(e?.reasoningEffort))
+        .map(e=>({id:e.reasoningEffort,description:description(e.description)}));
+      models.set(id,{id,name:description(m.displayName) || id,description:description(m.description),
+        isDefault:m.isDefault === true,efforts,
+        defaultEffort:efforts.some(e=>e.id===m.defaultReasoningEffort) ? m.defaultReasoningEffort : null});
+    }
+    cursor = page.nextCursor;
+    if (cursor && (cursors.has(cursor) || cursors.size >= 50)) throw Error('invalid model cursor');
+    cursors.add(cursor);
+  } while (validString(cursor));
+  return models.size ? {models:[...models.values()]} : {models:[],reason:'선택할 수 있는 Codex 모델이 없습니다.'};
+}
+
+function windowLabel(minutes,key) {
+  if (!Number.isFinite(minutes) || minutes<=0) return key==='primary' ? '기본 한도' : '추가 한도';
+  if (minutes===10080) return '주간 한도';
+  if (minutes===1440) return '일일 한도';
+  if (minutes%1440===0) return minutes/1440+'일 한도';
+  if (minutes%60===0) return minutes/60+'시간 한도';
+  return minutes+'분 한도';
+}
+
+function codexUsage(result) {
+  const legacy = result?.rateLimits;
+  const limits = Object.entries(result?.rateLimitsByLimitId ?? {}).filter(([,l])=>l);
+  const primaryId = legacy?.limitId || 'codex';
+  const windows = [];
+  let plan = description(legacy?.planType) || null;
+  function append(bucket,prefix) {
+    plan ??= description(bucket?.planType) || null;
+    for (const key of ['primary','secondary']) {
+      const w = bucket?.[key];
+      if (!Number.isFinite(w?.usedPercent)) continue;
+      const reset = w.resetsAt;
+      const label = windowLabel(w.windowDurationMins,key);
+      windows.push({
+        id:prefix ? prefix+':'+key : key,
+        label:prefix ? label+' ('+(description(bucket.limitName) || prefix)+')' : label,
+        usedPercent:Math.max(0,Math.min(100,w.usedPercent)),
+        resetsAt:Number.isFinite(reset) && reset>0 && reset<=8640000000000 ? reset*1000 : null,
+      });
+    }
+  }
+  // The legacy view normally repeats the default bucket. Do not count it twice.
+  const main = limits.find(([id,l])=>id===primaryId || l.limitId===primaryId);
+  append(main?.[1]);
+  if (!windows.length) append(legacy);
+  for (const entry of limits) if (entry!==main) append(entry[1],entry[0]);
+  return windows.length ? {available:true,plan,windows}
+    : {available:false,reason:'이 계정에서 제공하는 Codex 한도 정보가 없습니다.',windows:[]};
+}
+
+function lookupFailure(error,usage) {
+  const msg = error?.message ?? '';
+  if (usage && /api[ _-]?key/i.test(msg)) return 'API 키로 연결되어 한도 정보를 확인할 수 없습니다.';
+  if (/log[ -]?in|logged in|sign[ -]?in|authenticat|unauthorized|401|chatgpt account/i.test(msg))
+    return 'Codex 로그인이 필요합니다.';
+  if (/시간 초과|timeout/i.test(msg)) return 'Codex 응답이 늦어지고 있습니다. 잠시 후 다시 확인해 주세요.';
+  return usage ? 'Codex 사용량을 불러오지 못했습니다.' : 'Codex 모델 목록을 불러오지 못했습니다.';
+}
+
+export function createCodexAdapter({executable, spawn:launch=spawn, idleMs=600000, lookupTimeout=15000}={}) {
+  // Metadata calls never start a thread or touch a room's running turn.
+  async function lookup(usage) {
+    const session = new CodexSession({onEvent:()=>{}},{executable,spawn:launch,timeout:lookupTimeout});
+    try {
+      await session.initialize();
+      const rpc = (method,params)=>session.rpc(method,params,lookupTimeout);
+      if (usage) return codexUsage(await rpc('account/rateLimits/read',{}));
+      return await fetchModels(rpc);
+    } catch (error) {
+      const reason = lookupFailure(error,usage);
+      return usage ? {available:false,windows:[],reason} : {models:[],reason};
+    } finally {
+      await session.closeLookup();
+    }
+  }
   return {
     id:'codex',name:'Codex',kind:'codex',
-    capabilities:{approvals:true,questions:true,resume:true,streaming:true},
+    capabilities:{approvals:true,questions:true,resume:true,streaming:true,models:true,usage:true},
+    listModels:()=>lookup(false),
+    readUsage:()=>lookup(true),
     detect:()=>detectProgram('codex',executable ?? findExecutable('codex')),
     createSession:opts=>new CodexSession(opts,{executable,spawn:launch,idleMs}),
   };

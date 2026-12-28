@@ -10,13 +10,20 @@
  *   {type:'question', id:string, questions:Question[]} |
  *   {type:'done', status:'completed'|'interrupted'|'failed', error?:string} |
  *   {type:'error', message:string, fatal:boolean}} AdapterEvent
- * @typedef {{roomId:string, cwd:string, permissionMode:PermissionMode, resumeId?:string, instructions?:string, onEvent:(ev:AdapterEvent)=>void}} SessionOptions
+ * @typedef {{id:string, description:string}} Effort
+ * @typedef {{id:string, name:string, description:string, isDefault:boolean, efforts:Effort[], defaultEffort:string|null}} Model
+ * @typedef {{models:Model[], reason?:string}} ModelList
+ * @typedef {{id:string, label:string, usedPercent:number, resetsAt:number|null}} UsageWindow
+ * @typedef {{available:boolean, reason?:string, plan?:string|null, windows:UsageWindow[]}} Usage
+ * @typedef {{roomId:string, cwd:string, permissionMode:PermissionMode, resumeId?:string, instructions?:string,
+ *   model?:string, effort?:string, onEvent:(ev:AdapterEvent)=>void}} SessionOptions
  * @typedef {{send:(text:string)=>Promise<void>, respondApproval:(id:string, decision:Decision)=>boolean,
  *   respondQuestion:(id:string, answers:Record<string,string|string[]>)=>boolean,
  *   interrupt:()=>Promise<void>, stop:()=>Promise<void>}} Session
  * @typedef {{installed:boolean, version:string|null, path:string|null, loggedIn:boolean|null, note:string}} Detection
  * @typedef {{id:string, name:string, kind:'claude'|'codex'|'cli'|'fake',
- *   capabilities:{approvals:boolean, questions:boolean, resume:boolean, streaming:boolean},
+ *   capabilities:{approvals:boolean, questions:boolean, resume:boolean, streaming:boolean, models:boolean, usage:boolean},
+ *   listModels?:()=>Promise<ModelList>, readUsage?:()=>Promise<Usage>,
  *   detect:()=>Promise<Detection>, createSession:(opts:SessionOptions)=>Session}} Adapter
  */
 

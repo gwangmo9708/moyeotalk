@@ -27,14 +27,32 @@ test('계약과 레지스트리 검증', () => {
   for (const a of [...adapters, fake]) {
     assert.equal(typeof a.detect, 'function');
     assert.equal(typeof a.createSession, 'function');
-    for (const key of ['approvals','questions','resume','streaming'])
+    for (const key of ['approvals','questions','resume','streaming','models','usage'])
       assert.equal(typeof a.capabilities[key], 'boolean');
+    if (a.capabilities.models) assert.equal(typeof a.listModels,'function');
+    if (a.capabilities.usage) assert.equal(typeof a.readUsage,'function');
   }
   for (const invalid of [null, {}, {type:'activity'}, {type:'message',text:1},
     {type:'question',id:'x',questions:[{id:'y',text:'?',options:[{}]}]},
     {type:'approvalResolved',id:'x',decision:'ok',by:'user'}, {type:'done',status:'ok'}]) {
     assert.equal(isAdapterEvent(invalid), false);
     assert.throws(()=>assertAdapterEvent(invalid), TypeError);
+  }
+});
+
+test('데모 모델과 사용량, 방마다 다른 모델과 강도 표시', async ()=>{
+  const {models} = await fake.listModels();
+  assert.equal(models.length,2);
+  assert.equal(models[0].efforts.length,0);
+  const picked = {model:models[1].id,effort:models[1].efforts[0].id};
+  const usage = await fake.readUsage();
+  assert.ok(usage.available && usage.windows.every(w=>w.resetsAt>Date.now()));
+  for (const options of [picked,{}]) {
+    const {session,events} = setup(fake,'ask',options);
+    await session.send('[모여톡 "테스트" 대화방]\n사용자: @fake /model\n');
+    assert.ok(events.at(-2).text.includes(options.model || 'AI 기본 설정'));
+    assert.ok(events.at(-2).text.includes(options.effort || 'AI 기본 설정'));
+    await session.stop();
   }
 });
 
@@ -173,10 +191,84 @@ function protocol(handler, mode='ask', extra={}, runtime={}) {
     });
   });
   const adapter = createCodexAdapter({executable:'mock', spawn:()=>child,...runtime});
-  return {...setup(adapter,mode,extra), sent};
+  return {...setup(adapter,mode,extra), sent,adapter,child};
 }
 const context = {threadId:'thread',turnId:'turn'};
 const finish = (write,status='completed') => write({method:'turn/completed',params:{threadId:'thread',turn:{id:'turn',status}}});
+
+test('Codex 모델·강도는 시작과 재개에 적용하고 기본 설정 필드는 생략한다',async()=>{
+  for (const options of [{},{model:'custom',effort:'high'},{resumeId:'thread',model:'new',effort:'low'},
+    {resumeId:'thread',effort:'medium'},{resumeId:'thread'}]) {
+    const {session,sent,events} = protocol((m,write)=>{
+      if (m.method==='turn/start') finish(write);
+    },'ask',options);
+    await session.send('test');
+    await session.stop();
+    assert.equal(sent[2].method,options.resumeId?'thread/resume':'thread/start');
+    assert.equal(sent[2].params.threadId,options.resumeId);
+    assert.equal(sent[2].params.model,options.model);
+    assert.equal(sent[3].params.threadId,'thread');
+    assert.equal(sent[3].params.model,options.model);
+    assert.equal(sent[3].params.effort,options.effort);
+    assert.equal(events[0].resumeId,'thread');
+    assert.equal(events.at(-1).status,'completed');
+  }
+});
+
+test('Codex 모델 목록은 페이지를 끝까지 조회하고 숨김과 중복을 제외한다',async()=>{
+  const first = {id:'internal',model:'public',displayName:'Model',description:'first',isDefault:true,
+    supportedReasoningEfforts:[{reasoningEffort:'high',description:'deep'}],defaultReasoningEffort:'high'};
+  const {adapter,sent,child} = protocol((m,write)=>{
+    if (m.method==='model/list') write({id:m.id,result:m.params.cursor
+      ? {data:[first,{id:'other'}],nextCursor:null}
+      : {data:[first,{model:'hidden',hidden:true}],nextCursor:'page2'}});
+  });
+  const {models} = await adapter.listModels();
+  assert.deepEqual(models.map(m=>m.id),['public','other']);
+  assert.deepEqual(models[0],{id:'public',name:'Model',description:'first',isDefault:true,
+    efforts:[{id:'high',description:'deep'}],defaultEffort:'high'});
+  assert.equal(models[1].defaultEffort,null);
+  assert.deepEqual(sent.map(m=>m.method),['initialize','initialized','model/list','model/list']);
+  assert.equal(sent[2].params.includeHidden,false);
+  assert.equal(sent[3].params.cursor,'page2');
+  assert.ok(child.stdin.destroyed);
+});
+
+test('Codex 사용량은 한도별 창, 주간 단일 창, 추가 한도, 초기화 초 단위를 처리한다',async()=>{
+  const weekly = {usedPercent:110,windowDurationMins:10080,resetsAt:1820000000};
+  const main = {limitId:'codex',planType:'plus',primary:weekly,secondary:null};
+  const extra = {limitName:'Extra',primary:{usedPercent:20.5,windowDurationMins:300,resetsAt:null},
+    secondary:{usedPercent:null,windowDurationMins:60}};
+  for (const multi of [true,false]) {
+    const {adapter,sent} = protocol((m,write)=>{
+      if (m.method==='account/rateLimits/read') write({id:m.id,result:{
+        accountId:'secret',rateLimits:main,rateLimitsByLimitId:multi?{codex:main,extra}:null}});
+    });
+    const usage = await adapter.readUsage();
+    assert.equal(usage.available,true);
+    assert.equal(usage.plan,'plus');
+    assert.equal(usage.windows.length,multi?2:1);
+    assert.deepEqual(usage.windows[0],{id:'primary',label:'주간 한도',usedPercent:100,resetsAt:1820000000000});
+    if (multi) assert.deepEqual(usage.windows[1],{id:'extra:primary',label:'5시간 한도 (Extra)',usedPercent:20.5,resetsAt:null});
+    assert.ok(!JSON.stringify(usage).includes('secret'));
+    assert.equal(sent.length,3);
+  }
+});
+
+test('Codex 빈 한도, 인증 오류, 응답 지연은 원문을 노출하지 않고 실패를 반환한다',async()=>{
+  for (const reply of [{result:{rateLimits:{primary:null}}},{error:{message:'Not logged in: secret'}},
+    {error:{message:'API key: secret'}},null]) {
+    const {adapter,child} = protocol((m,write)=>{
+      if (m.method==='account/rateLimits/read' && reply) write({id:m.id,...reply});
+    },'ask',{},{lookupTimeout:50});
+    const result = await adapter.readUsage();
+    assert.equal(result.available,false);
+    assert.deepEqual(result.windows,[]);
+    assert.match(result.reason,/[가-힣]/);
+    assert.doesNotMatch(result.reason,/secret/);
+    assert.ok(child.stdout.destroyed);
+  }
+});
 
 test('Codex 잡음과 깨진 알림은 건너뛰고 정상 응답을 계속 읽는다', {timeout:3000}, async () => {
   const {session,events} = protocol((msg,write,child)=>{

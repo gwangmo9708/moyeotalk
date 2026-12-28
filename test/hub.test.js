@@ -330,3 +330,50 @@ test('an AI that stops without a word after a refusal is explained to the user',
   assert.ok(t.notices(room.id).some((n) => n.includes('거절된 작업에서 멈췄습니다')));
   t.cleanup();
 });
+
+test('each AI in each room can be given its own model and reasoning effort, applied from its next turn', async () => {
+  const claude = scripted('claude', 'Claude', reply('네'));
+  const ended = [];
+  const rooms = fs.mkdtempSync(path.join(os.tmpdir(), 'moyeotalk-test-'));
+  const db = openDb(':memory:');
+  const hub = createHub({ db, config: { rooms, maxAutoTurns: 8 }, adapters: [claude], onTurnEnd: (id) => ended.push(id) });
+  hub.setAgents([{ id: 'claude', name: 'Claude', installed: true }]);
+  const idle = async () => { for (let i = 0; i < 400 && hub.busy(); i++) await new Promise((r) => setTimeout(r, 5)); };
+  const notices = (roomId) => db.listMessages(roomId).filter((m) => m.kind === 'system').map((m) => m.text);
+  try {
+    const room = hub.createRoom({ name: '모델 방', memberIds: ['claude'] });
+    assert.deepEqual(room.settings, { claude: { model: null, effort: null } }, 'a new room uses each AI as it is set up');
+    hub.postMessage(room.id, '첫 질문');
+    await idle();
+    assert.equal(claude.sessions.length, 1);
+    assert.equal(claude.sessions[0].opts.model, undefined);
+    assert.deepEqual(ended, ['claude'], 'the end of a turn is reported, so usage can be read again');
+
+    hub.setMemberModel(room.id, 'claude', { model: 'sonnet', effort: 'high' }, { modelName: 'Sonnet 5.6', effortName: '높음' });
+    assert.deepEqual(hub.room(room.id).settings.claude, { model: 'sonnet', effort: 'high' });
+    assert.match(notices(room.id).at(-1), /Claude의 설정을 바꿨습니다. 모델은 Sonnet 5.6, 추론 강도는 높음입니다/);
+    assert.equal(claude.sessions.length, 1, 'nothing is restarted until the AI is next called');
+    const before = notices(room.id).length;
+    hub.setMemberModel(room.id, 'claude', { model: 'sonnet', effort: 'high' });
+    assert.equal(notices(room.id).length, before, 'choosing the same thing again says nothing');
+
+    hub.postMessage(room.id, '둘째 질문');
+    await idle();
+    assert.equal(claude.sessions.length, 2, 'a fresh session carries the new choice');
+    assert.equal(claude.sessions[0].stopped, true);
+    assert.deepEqual([claude.sessions[1].opts.model, claude.sessions[1].opts.effort], ['sonnet', 'high']);
+
+    hub.setMemberModel(room.id, 'claude', { model: null, effort: null });
+    assert.match(notices(room.id).at(-1), /모델은 AI 기본 설정, 추론 강도는 AI 기본 설정/);
+    assert.throws(() => hub.setMemberModel(room.id, 'codex', { model: 'x' }), /멤버가 아닙니다/);
+    assert.throws(() => hub.setMemberModel(room.id, 'claude', { model: 'a b; rm' }), /고를 수 없는 값/);
+
+    // The choice survives a restart: it is stored with the room.
+    const again = createHub({ db, config: { rooms, maxAutoTurns: 8 }, adapters: [claude] });
+    hub.setMemberModel(room.id, 'claude', { model: 'haiku', effort: null });
+    assert.deepEqual(again.room(room.id).settings.claude, { model: 'haiku', effort: null });
+  } finally {
+    db.close();
+    fs.rmSync(rooms, { recursive: true, force: true });
+  }
+});

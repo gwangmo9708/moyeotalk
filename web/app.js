@@ -101,6 +101,8 @@ const state = {
   drawer: false,
   setup: null, // the "get your AIs ready" screen: null = show it only while no AI is ready, true = shown, false = put away
   moreAi: false, // whether the optional AIs are unfolded on that screen
+  usage: {}, // agent id -> how much of its plan is used, as the server last read it
+  models: {}, // agent id -> the models it offers, or 'loading'; fetched the first time a room's settings are opened
 };
 const agentOf = (id) => state.agents.find((a) => a.id === id);
 const agentName = (id) => (id === 'user' ? '나' : agentOf(id)?.name ?? id);
@@ -114,6 +116,104 @@ function avatar(id, { size = '', status = '' } = {}) {
 function cluster(r) {
   const ids = r.members.slice(0, 4);
   return h('span', { class: 'cluster', dataset: { n: ids.length > 2 ? 'many' : String(ids.length) } }, ids.map((id) => avatar(id, { status: r.status[id] })));
+}
+
+// ---------- how much of each AI's plan is left ----------
+const leftOf = (w) => Math.max(0, Math.min(100, 100 - w.usedPercent));
+/** The window closest to running out is the one that will stop the AI first. */
+const tightest = (usage) => (usage?.available && usage.windows.length ? usage.windows.reduce((a, b) => (leftOf(b) < leftOf(a) ? b : a)) : null);
+const lowText = (left) => (left <= 10 ? '거의 다 썼습니다' : left <= 25 ? '얼마 남지 않았습니다' : '');
+function resetText(ms) {
+  if (!ms) return '';
+  const when = new Date(ms);
+  const time = when.toLocaleTimeString('ko-KR', { hour: 'numeric', minute: '2-digit' });
+  return `${sameDay(ms, Date.now()) ? time : `${when.toLocaleDateString('ko-KR', { month: 'long', day: 'numeric' })} ${time}`}에 다시 채워집니다`;
+}
+/** A thin bar showing what is left. It takes the AI's own colour; a low amount is also said in words, never by colour alone. */
+function meter(agentId, w) {
+  const left = leftOf(w);
+  return h('span', { class: 'meter', style: `--c:${look(agentId)[0]}`, role: 'meter', 'aria-valuemin': '0', 'aria-valuemax': '100', 'aria-valuenow': String(Math.round(left)), 'aria-label': `${agentName(agentId)} ${w.label} 남은 양` },
+    h('span', { class: 'meter-fill', style: `width:${left}%` }));
+}
+function renderUsageList() {
+  const rows = state.agents.filter(isReady).map((a) => [a, tightest(state.usage[a.id])]).filter(([, w]) => w);
+  const list = $('#usage-list');
+  list.hidden = !rows.length;
+  fill(list, rows.map(([a, w]) => {
+    const left = Math.round(leftOf(w));
+    const all = state.usage[a.id].windows.map((x) => `${x.label}: ${Math.round(leftOf(x))}% 남음${x.resetsAt ? `, ${resetText(x.resetsAt)}` : ''}`).join('\n');
+    return h('button', { class: 'usage-row', type: 'button', title: all, onclick: openSetup },
+      h('span', { class: 'usage-name' }, a.name), meter(a.id, w),
+      h('span', { class: `usage-left ${left <= 25 ? 'low' : ''}` }, `${left}% 남음`));
+  }));
+}
+function usageBlock(a) {
+  const usage = state.usage[a.id];
+  if (!a.capabilities?.usage || !usage) return null;
+  if (!usage.available) return h('p', { class: 'setup-note' }, `남은 사용량: ${usage.reason || '확인할 수 없습니다'}`);
+  return h('div', { class: 'usage-block' },
+    h('h4', {}, '남은 사용량'),
+    usage.windows.map((w) => {
+      const left = Math.round(leftOf(w));
+      return h('div', { class: 'usage-line' },
+        h('span', { class: 'usage-label' }, w.label), meter(a.id, w),
+        h('span', { class: 'usage-figure' }, h('strong', {}, `${left}%`), ' 남음', lowText(left) && h('span', { class: 'low' }, ` (${lowText(left)})`)),
+        w.resetsAt && h('span', { class: 'usage-reset' }, resetText(w.resetsAt)));
+    }));
+}
+
+// ---------- models and reasoning effort, per AI in a room ----------
+const EFFORT_NAMES = { none: '없음', minimal: '최소', low: '낮음', medium: '보통', high: '높음', xhigh: '매우 높음', max: '최대', ultra: '울트라' };
+/** The models an AI offers; asked once, the first time they are needed. Returns null while the answer is on its way. */
+function modelsOf(agentId) {
+  const known = state.models[agentId];
+  if (Array.isArray(known) || known === 'failed') return known;
+  if (!known) {
+    state.models[agentId] = 'loading';
+    // An empty list is an answer too ("could not be read"), kept as a failure so the person can ask again instead of the page asking in a loop.
+    api('GET', `/api/agents/${agentId}/models`).then(({ models }) => { state.models[agentId] = models?.length ? models : 'failed'; }, () => { state.models[agentId] = 'failed'; }).finally(renderDrawer);
+  }
+  return null;
+}
+function modelPicker(r, agentId) {
+  if (!agentOf(agentId)?.capabilities?.models) return null;
+  const models = modelsOf(agentId);
+  if (!models) return h('div', { class: 'member-settings' }, h('span', { class: 'person-note' }, '모델 목록을 불러오는 중…'));
+  if (models === 'failed') {
+    return h('div', { class: 'member-settings' },
+      h('span', { class: 'person-note' }, '모델 목록을 불러오지 못했습니다.'),
+      h('button', { class: 'btn btn-quiet btn-small', type: 'button', onclick: () => { delete state.models[agentId]; renderDrawer(); } }, '다시 시도'));
+  }
+  const chosen = r.settings?.[agentId] ?? { model: null, effort: null };
+  const usual = models.find((m) => m.isDefault);
+  const efforts = (models.find((m) => m.id === chosen.model) ?? usual)?.efforts ?? [];
+  // The choice is made: let go of the list, so the redraw that follows the save is not held back for it.
+  const save = async (body, picker) => {
+    document.activeElement?.blur?.();
+    for (const list of picker.querySelectorAll('select')) list.disabled = true; // one change at a time
+    try {
+      upsertRoom((await api('PATCH', `/api/rooms/${r.id}/members/${agentId}`, body)).room);
+    } catch (e) {
+      toast(e.message, 'error');
+    } finally {
+      renderDrawer(); // on failure this puts the lists back to what is actually saved
+    }
+  };
+  const option = (value, text, current) => h('option', { value, selected: (current ?? '') === value }, text);
+  return h('div', { class: 'member-settings' },
+    h('label', {}, h('span', {}, '모델'),
+      h('select', { class: 'select', onchange: (e) => {
+        const model = e.target.value || null;
+        const offered = (models.find((m) => m.id === model) ?? usual)?.efforts ?? [];
+        // An effort the newly chosen model does not offer goes back to that model's own default.
+        save({ model, effort: offered.some((x) => x.id === chosen.effort) ? chosen.effort : null }, e.target.closest('.member-settings'));
+      } },
+        option('', usual ? `AI 기본 설정 (${usual.name})` : 'AI 기본 설정', chosen.model),
+        models.map((m) => option(m.id, m.name, chosen.model)))),
+    efforts.length ? h('label', {}, h('span', {}, '추론 강도'),
+      h('select', { class: 'select', onchange: (e) => save({ model: chosen.model, effort: e.target.value || null }, e.target.closest('.member-settings')) },
+        option('', 'AI 기본 설정', chosen.effort),
+        efforts.map((x) => option(x.id, EFFORT_NAMES[x.id] ?? x.id, chosen.effort)))) : null);
 }
 
 // ---------- sidebar ----------
@@ -136,6 +236,7 @@ function renderRooms() {
   const ready = state.agents.filter(isReady);
   fill($('#agent-summary'), ...ready.slice(0, 5).map((a) => avatar(a.id, { size: 'small' })), h('span', {}, ready.length ? `AI ${ready.length}개 준비됨` : '준비된 AI 없음'));
   $('#setup-open').dataset.attention = String(state.agents.some((a) => !a.setup?.optional && !isReady(a)));
+  renderUsageList();
   const unread = state.rooms.reduce((n, r) => n + (r.id === state.current ? 0 : r.unread), 0);
   document.title = unread ? `(${unread}) 모여톡` : '모여톡';
 }
@@ -247,6 +348,7 @@ function setupCard(a) {
       guide?.loginUnknown && h('p', { class: 'setup-note' }, '로그인되어 있는지는 확인하지 못했습니다. 초대했는데 답이 오지 않으면 로그인이 필요한 것일 수 있습니다.'),
       guide?.loginUnknown && guide.login.canOpen && h('div', { class: 'row' }, signIn('btn-line btn-small')),
       a.capabilities && !a.capabilities.approvals && a.kind !== 'fake' && h('p', { class: 'setup-note' }, '이 AI는 승인 카드 없이 자체 설정대로 동작합니다.'),
+      step === 'ready' && usageBlock(a),
     ];
   }
   return h('section', { class: 'setup-card', style: `--c:${look(a.id)[0]}`, dataset: { step } },
@@ -280,7 +382,11 @@ function renderSetup(main) {
     h('footer', { class: 'setup-foot' },
       h('div', { class: 'row' },
         anyReady && h('button', { class: 'btn btn-primary', type: 'button', onclick: openNewRoom }, state.rooms.length ? '새 대화방 만들기' : '첫 대화방 만들기'),
-        h('button', { class: `btn ${anyReady ? 'btn-line' : 'btn-primary'}`, type: 'button', disabled: checking, onclick: () => recheck() }, checking ? '확인하는 중…' : '다시 확인')),
+        h('button', { class: `btn ${anyReady ? 'btn-line' : 'btn-primary'}`, type: 'button', disabled: checking, onclick: () => recheck() }, checking ? '확인하는 중…' : '다시 확인'),
+        anyReady && h('button', { class: 'btn btn-quiet', type: 'button', onclick: guard(async (e) => {
+          e.target.disabled = true;
+          try { state.usage = (await api('POST', '/api/usage/refresh')).usage; toast('남은 사용량을 다시 읽었습니다'); } finally { renderRooms(); if (!state.current && state.setup) renderMain(); }
+        }) }, '사용량 새로 읽기')),
       waiting && h('p', { class: 'setup-note' }, '설치나 로그인을 마치고 이 창으로 돌아오면 자동으로 다시 확인합니다. 그래도 바뀌지 않으면 모여톡을 닫았다가 다시 실행해 주세요.'))));
   fill(main, view);
   view.scrollTop = top;
@@ -611,6 +717,9 @@ function renderDrawer() {
   const drawer = $('#drawer');
   drawer.hidden = !r || !state.drawer;
   if (drawer.hidden) return;
+  // Redrawing would snap shut a list the person is choosing from; the next update draws the settled state.
+  if (drawer.contains(document.activeElement) && document.activeElement.tagName === 'SELECT') { drawer.dataset.stale = 'true'; return; }
+  delete drawer.dataset.stale;
   const others = state.agents.filter((a) => !r.members.includes(a.id));
   const change = (body) => guard(() => api('PATCH', `/api/rooms/${r.id}`, body));
   const nameInput = h('input', { class: 'input', value: r.name, maxlength: 60, 'aria-label': '대화방 이름', onkeydown: (e) => { if (e.key === 'Enter') e.target.blur(); }, onblur: (e) => { const v = e.target.value.trim(); if (v && v !== r.name) change({ name: v })(); else e.target.value = r.name; } });
@@ -620,9 +729,10 @@ function renderDrawer() {
     h('div', { class: 'section' },
       h('h4', {}, `멤버 ${r.members.length + 1}명`),
       h('div', { class: 'person' }, h('span', { class: 'avatar', style: '--c:var(--ink)' }, '나'), h('div', { class: 'person-text' }, h('div', { class: 'person-name' }, '나'), h('div', { class: 'person-note' }, '방장'))),
-      r.members.map((id) => h('div', { class: 'person' }, avatar(id, { status: r.status[id] }),
+      r.members.flatMap((id) => [h('div', { class: 'person' }, avatar(id, { status: r.status[id] }),
         h('div', { class: 'person-text' }, h('div', { class: 'person-name' }, agentName(id)), h('div', { class: 'person-note' }, STATUS_TEXT[r.status[id]] ?? (agentOf(id)?.version ? `버전 ${agentOf(id).version}` : ''))),
-        h('button', { class: 'btn btn-quiet btn-small', type: 'button', onclick: guard(() => api('DELETE', `/api/rooms/${r.id}/members/${id}`)) }, '내보내기')))),
+        h('button', { class: 'btn btn-quiet btn-small', type: 'button', onclick: guard(() => api('DELETE', `/api/rooms/${r.id}/members/${id}`)) }, '내보내기')),
+      modelPicker(r, id)])),
     others.length ? h('div', { class: 'section' },
       h('h4', {}, '초대할 수 있는 AI'),
       others.map((a) => h('div', { class: 'person' }, h('span', { class: `avatar ${isReady(a) ? '' : 'off'}`, style: `--c:${look(a.id)[0]}` }, look(a.id)[1]),
@@ -720,6 +830,7 @@ async function loadState() {
   const data = await api('GET', '/api/state');
   state.agents = data.agents;
   state.rooms = data.rooms;
+  api('GET', '/api/usage').then(({ usage }) => { state.usage = usage ?? {}; renderRooms(); if (!state.current && state.setup) renderMain(); }, () => {});
   if (state.current && !room()) state.current = null;
   renderRooms();
 }
@@ -735,7 +846,9 @@ function connect() {
   };
   es.onerror = () => { if (++failures === 4) toast('모여톡과 연결이 끊겼습니다. 프로그램을 다시 실행해 주세요.', 'error'); };
   const on = (type, fn) => es.addEventListener(type, (e) => fn(JSON.parse(e.data)));
-  on('agents', ({ agents }) => { state.agents = agents; renderRooms(); if (!state.current) renderMain(); else renderDrawer(); });
+  // Looking for the AIs again may have changed what they can offer (one was just signed in), so their model lists are asked for afresh.
+  on('agents', ({ agents }) => { state.agents = agents; state.models = {}; renderRooms(); if (!state.current) renderMain(); else renderDrawer(); });
+  on('usage', ({ usage }) => { state.usage = usage ?? {}; renderRooms(); if (!state.current && state.setup) renderMain(); });
   on('room.update', ({ room: r }) => {
     const before = room();
     upsertRoom(r);
@@ -764,6 +877,8 @@ function connect() {
 $('#new-room').addEventListener('click', openNewRoom);
 $('#setup-open').addEventListener('click', openSetup);
 document.addEventListener('visibilitychange', () => { if (!document.hidden) markRead(); });
+// A settings list that was left open held back a redraw; catch up when it closes.
+$('#drawer').addEventListener('focusout', () => setTimeout(() => { if ($('#drawer').dataset.stale) renderDrawer(); }, 0));
 // Coming back from the browser or a sign-in window is the cue to look again; nobody should have to restart for it.
 window.addEventListener('focus', () => {
   if (!state.current && state.setup && Date.now() - checkedAt > 4000 && state.agents.some((a) => !isReady(a))) recheck({ quiet: true });

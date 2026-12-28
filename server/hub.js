@@ -48,7 +48,7 @@ export function parseHandoff(text, members, selfId) {
   return target && target.id !== selfId ? target.id : null;
 }
 
-export function createHub({ db, config, adapters, log = () => {} }) {
+export function createHub({ db, config, adapters, log = () => {}, onTurnEnd = () => {} }) {
   const byId = new Map(adapters.map((a) => [a.id, a]));
   const listeners = new Set();
   // roomId -> { queue: [{ agentId, by: 'user' | 'ai' }], current, sessions, turnsSinceUser, pumping }
@@ -81,6 +81,8 @@ export function createHub({ db, config, adapters, log = () => {} }) {
     return {
       ...room,
       members: db.activeMembers(room.id).map((m) => m.agentId),
+      // Per AI in this room: the chosen model and reasoning effort, null where the AI's own setting applies.
+      settings: Object.fromEntries(db.activeMembers(room.id).map((m) => [m.agentId, { model: m.model, effort: m.effort }])),
       status: statuses(room.id),
       last: last && { sender: last.sender, kind: last.kind, text: last.kind === 'text' ? last.text.slice(0, 120) : last.meta.title ?? '질문이 있습니다', at: last.createdAt },
       unread: db.unreadCount(room.id, room.lastReadSeq),
@@ -143,14 +145,19 @@ export function createHub({ db, config, adapters, log = () => {} }) {
   function sessionFor(room, member) {
     const r = rt(room.id);
     const cached = r.sessions.get(member.agentId);
-    if (cached && cached.mode === room.permissionMode && cached.cwd === room.cwd) return cached;
-    cached?.session.stop().catch(() => {});
-    const entry = { mode: room.permissionMode, cwd: room.cwd, onEvent: () => {} };
+    // A session is made for one folder, one permission mode, one model and one effort; a change to any of them takes
+    // effect here, at the start of the AI's next turn, by resuming its conversation in a fresh session.
+    if (cached && cached.mode === room.permissionMode && cached.cwd === room.cwd && cached.model === member.model && cached.effort === member.effort) return cached;
+    const entry = { mode: room.permissionMode, cwd: room.cwd, model: member.model, effort: member.effort, onEvent: () => {} };
+    // The old session must let go of the conversation before the new one resumes it; a session that will not stop is not waited on forever.
+    if (cached) entry.handover = Promise.race([cached.session.stop().catch(() => {}), new Promise((resolve) => setTimeout(resolve, 5000).unref?.())]);
     entry.session = byId.get(member.agentId).createSession({
       roomId: room.id,
       cwd: room.cwd,
       permissionMode: room.permissionMode,
       resumeId: member.resumeId ?? undefined,
+      model: member.model ?? undefined,
+      effort: member.effort ?? undefined,
       instructions: instructionsFor(room, member.agentId),
       onEvent: (ev) => entry.onEvent(ev),
     });
@@ -259,6 +266,7 @@ export function createHub({ db, config, adapters, log = () => {} }) {
     };
 
     try {
+      if (entry.handover) { await entry.handover; entry.handover = null; }
       await entry.session.send(prompt.text);
     } catch (e) {
       turn.done = { type: 'done', status: 'failed', error: String(e?.message ?? e) };
@@ -274,6 +282,7 @@ export function createHub({ db, config, adapters, log = () => {} }) {
       if (card?.meta.state === 'pending') patch(seq, { meta: { ...card.meta, state: 'expired' } });
     }
     r.current = null;
+    try { onTurnEnd(agentId); } catch { /* a listener must not break the room */ }
 
     if (done.status === 'failed') {
       notice(roomId, `${adapter.name}의 응답이 실패했습니다: ${done.error || '알 수 없는 오류'}`);
@@ -449,6 +458,23 @@ export function createHub({ db, config, adapters, log = () => {} }) {
       const agent = needAgent(agentId);
       if (!db.joinMember(roomId, agentId)) throw new UserError(`${agent.name}님은 이미 이 방에 있습니다.`);
       notice(roomId, `${agent.name}님을 초대했습니다. 최근 대화를 읽고 참여합니다.`);
+      pushRoom(roomId);
+    },
+
+    /**
+     * Chooses the model and reasoning effort one AI uses in one room; null means the AI's own setting.
+     * The caller has already checked the values against that AI's own list and passes the names to show.
+     */
+    setMemberModel(roomId, agentId, { model = null, effort = null } = {}, { modelName, effortName } = {}) {
+      needRoom(roomId);
+      const member = db.activeMembers(roomId).find((m) => m.agentId === agentId);
+      if (!member) throw new UserError('이 방의 멤버가 아닙니다.');
+      for (const value of [model, effort]) {
+        if (value !== null && (typeof value !== 'string' || !/^[\w.:\-[\]/]{1,80}$/.test(value))) throw new UserError('고를 수 없는 값입니다.');
+      }
+      if (member.model === model && member.effort === effort) return;
+      db.setMemberModel(roomId, agentId, { model, effort });
+      notice(roomId, `${nameOf(agentId)}의 설정을 바꿨습니다. 모델은 ${model ? modelName || model : 'AI 기본 설정'}, 추론 강도는 ${effort ? effortName || effort : 'AI 기본 설정'}입니다. 다음 답부터 적용됩니다.`);
       pushRoom(roomId);
     },
 

@@ -3,7 +3,7 @@ import test from 'node:test';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createClaudeAdapter, describeTool, detectClaude } from '../server/adapters/claude.js';
+import { createClaudeAdapter, describeTool, detectClaude, toModelList, toUsage } from '../server/adapters/claude.js';
 import { isAdapterEvent } from '../server/adapters/contract.js';
 
 /**
@@ -194,4 +194,68 @@ test('detection asks Claude Code whether someone is signed in, and keeps only th
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }
+});
+
+test('the room\'s model and effort go to Claude Code; unset leaves its own setting alone', async () => {
+  const plain = open(async function* () { yield say('네'); yield ok; });
+  await plain.session.send('안녕');
+  assert.deepEqual([plain.seen.calls[0].model, plain.seen.calls[0].effort], [undefined, undefined]);
+  const chosen = open(async function* () { yield say('네'); yield ok; }, { model: 'sonnet', effort: 'low', resumeId: 'old-session' });
+  await chosen.session.send('안녕');
+  assert.deepEqual([chosen.seen.calls[0].model, chosen.seen.calls[0].effort, chosen.seen.calls[0].resume], ['sonnet', 'low', 'old-session'], 'the conversation is resumed with the new choice');
+});
+
+test('model list: Claude Code\'s own list in the shared shape, without its "default" row', () => {
+  const { models } = toModelList([
+    { value: 'default', resolvedModel: 'claude-opus-5-6', displayName: 'Default (recommended)', description: 'Opus', supportsEffort: true, supportedEffortLevels: ['low', 'high'] },
+    { value: 'opus', resolvedModel: 'claude-opus-5-6', displayName: 'Opus 5.6', description: 'For complex work', supportsEffort: true, supportedEffortLevels: ['low', 'high'] },
+    { value: 'claude-opus-5-6', resolvedModel: 'claude-opus-5-6', displayName: 'Opus 5.6 (pinned)', description: '' , supportsEffort: true, supportedEffortLevels: ['low'] },
+    { value: 'claude-haiku-4-5', displayName: 'Haiku 4.5', description: 'Fastest' },
+  ]);
+  assert.deepEqual(models.map((m) => [m.id, m.name, m.isDefault, m.efforts.map((e) => e.id)]), [
+    ['opus', 'Opus 5.6', true, ['low', 'high']],
+    ['claude-opus-5-6', 'Opus 5.6 (pinned)', false, ['low']],
+    ['claude-haiku-4-5', 'Haiku 4.5', false, []],
+  ]);
+  assert.deepEqual(toModelList(undefined), { models: [] });
+});
+
+test('usage: plan windows become "how much is used and when it resets"; no account detail is kept', async () => {
+  const answer = {
+    subscription_type: 'max', rate_limits_available: true,
+    session: { total_cost_usd: 1 },
+    rate_limits: {
+      five_hour: { utilization: 2, utilization_precise: 1.7, resets_at: '2026-12-28T04:50:00+00:00' },
+      seven_day: { utilization: 8, resets_at: null },
+      seven_day_opus: null,
+      model_scoped: [{ display_name: 'Fable', utilization: 12, utilization_precise: 11.1, resets_at: '2026-12-29T08:00:00+00:00' }],
+      extra_usage: { is_enabled: false },
+    },
+  };
+  assert.deepEqual(toUsage(answer), { available: true, plan: 'max', windows: [
+    { id: 'five_hour', label: '5시간 한도', usedPercent: 1.7, resetsAt: Date.parse('2026-12-28T04:50:00Z') },
+    { id: 'seven_day', label: '주간 한도', usedPercent: 8, resetsAt: null },
+    { id: 'model:Fable', label: '주간 한도 (Fable)', usedPercent: 11.1, resetsAt: Date.parse('2026-12-29T08:00:00Z') },
+  ] });
+  const apiKey = toUsage({ subscription_type: null, rate_limits_available: false, rate_limits: null });
+  assert.equal(apiKey.available, false);
+  assert.match(apiKey.reason, /API 키/);
+
+  // Asking opens Claude Code without sending a message, and closes it afterwards.
+  let closed = 0;
+  const sent = [];
+  const query = ({ prompt }) => {
+    (async () => { for await (const m of prompt) sent.push(m); })();
+    return { supportedModels: async () => [{ value: 'opus', displayName: 'Opus' }], usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET: async () => answer, close() { closed += 1; } };
+  };
+  const adapter = createClaudeAdapter({ query });
+  assert.deepEqual((await adapter.listModels()).models.map((m) => m.id), ['opus']);
+  assert.equal((await adapter.readUsage()).windows.length, 3);
+  assert.equal(closed, 2);
+  await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual(sent, [], 'nothing is said to the model');
+  const old = createClaudeAdapter({ query: () => ({ close() {} }) });
+  assert.match((await old.readUsage()).reason, /사용량을 알려 주지 않습니다/);
+  const broken = createClaudeAdapter({ query: () => ({ usage: async () => { throw new Error('not signed in'); }, close() {} }) });
+  assert.deepEqual(await broken.readUsage(), { available: false, reason: '사용량을 확인하지 못했습니다.', plan: null, windows: [] });
 });

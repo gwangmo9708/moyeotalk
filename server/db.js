@@ -35,13 +35,16 @@ CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 `;
 
 const toRoom = (r) => r && { id: r.id, name: r.name, cwd: r.cwd, permissionMode: r.permission_mode, createdAt: r.created_at, lastReadSeq: r.last_read_seq };
-const toMember = (m) => ({ roomId: m.room_id, agentId: m.agent_id, joinedAt: m.joined_at, leftAt: m.left_at, resumeId: m.resume_id, deliveredSeq: m.delivered_seq });
+const toMember = (m) => ({ roomId: m.room_id, agentId: m.agent_id, joinedAt: m.joined_at, leftAt: m.left_at, resumeId: m.resume_id, deliveredSeq: m.delivered_seq, model: m.model ?? null, effort: m.effort ?? null });
 const toMessage = (m) => m && { seq: m.seq, roomId: m.room_id, sender: m.sender, kind: m.kind, text: m.text, meta: JSON.parse(m.meta), status: m.status, createdAt: m.created_at };
 
 export function openDb(file) {
   const db = new DatabaseSync(file);
   db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;');
   db.exec(SCHEMA);
+  // Added after the first release: which model and how much reasoning each AI uses in each room (NULL = the AI's own setting).
+  const memberColumns = new Set(db.prepare('PRAGMA table_info(members)').all().map((c) => c.name));
+  for (const column of ['model', 'effort']) if (!memberColumns.has(column)) db.exec(`ALTER TABLE members ADD COLUMN ${column} TEXT`);
   const q = (sql) => db.prepare(sql);
 
   // Work that was in flight when the program last closed can no longer finish.
@@ -87,6 +90,9 @@ export function openDb(file) {
     leaveMember: (roomId, agentId) => q('UPDATE members SET left_at = ?, resume_id = NULL, delivered_seq = 0 WHERE room_id = ? AND agent_id = ? AND left_at IS NULL').run(Date.now(), roomId, agentId).changes > 0,
     setMemberSession(roomId, agentId, resumeId) {
       q('UPDATE members SET resume_id = ? WHERE room_id = ? AND agent_id = ?').run(resumeId, roomId, agentId);
+    },
+    setMemberModel(roomId, agentId, { model, effort }) {
+      q('UPDATE members SET model = ?, effort = ? WHERE room_id = ? AND agent_id = ?').run(model ?? null, effort ?? null, roomId, agentId);
     },
     setMemberDelivered(roomId, agentId, seq) {
       q('UPDATE members SET delivered_seq = MAX(delivered_seq, ?) WHERE room_id = ? AND agent_id = ?').run(seq, roomId, agentId);

@@ -126,6 +126,9 @@ class ClaudeSession {
         options: {
           cwd,
           resume: this.#resumeId,
+          // Unset means "whatever Claude Code itself is set to", which is how every room starts.
+          model: this.#opts.model || undefined,
+          effort: this.#opts.effort || undefined,
           abortController: this.#abort,
           includePartialMessages: true,
           // 'auto' lets Claude edit files inside the room's folder; commands still come to the user.
@@ -274,14 +277,93 @@ class ClaudeSession {
   }
 }
 
+/**
+ * Starts Claude Code without saying anything to it, asks it one thing about itself, and closes it again.
+ * Nothing is sent to the model, so this uses none of the plan's allowance.
+ */
+async function ask(queryFn, question, { timeoutMs = 20_000 } = {}) {
+  const query = queryFn ?? (await import('@anthropic-ai/claude-agent-sdk')).query;
+  let release;
+  const idle = new Promise((resolve) => { release = resolve; });
+  const stream = query({ prompt: (async function* () { await idle; })(), options: { cwd: os.homedir(), settingSources: [] } });
+  let timer;
+  try {
+    return await Promise.race([
+      question(stream),
+      new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('Claude Code가 응답하지 않습니다.')), timeoutMs); }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+    release();
+    try { stream.close?.(); } catch { /* already closed */ }
+  }
+}
+
+/** The models this account can pick, in the shape every adapter shares. "default" is left out: an unset model already means that. */
+export function toModelList(infos) {
+  const list = Array.isArray(infos) ? infos : [];
+  const usual = list.find((m) => m.value === 'default')?.resolvedModel;
+  let marked = false;
+  return {
+    models: list.filter((m) => m?.value && m.value !== 'default').map((m) => {
+      const isDefault = !marked && Boolean(usual) && (m.resolvedModel ?? m.value) === usual;
+      marked ||= isDefault;
+      return {
+        id: m.value,
+        name: m.displayName || m.value,
+        description: m.description ?? '',
+        isDefault,
+        efforts: (m.supportsEffort === false ? [] : m.supportedEffortLevels ?? []).map((id) => ({ id, description: '' })),
+        defaultEffort: null,
+      };
+    }),
+  };
+}
+
+const WINDOW_LABELS = { five_hour: '5시간 한도', seven_day: '주간 한도' };
+/** Claude Code's own "/usage" answer, reduced to what the chat window shows. Account details are not kept. */
+export function toUsage(answer) {
+  const plan = typeof answer?.subscription_type === 'string' ? answer.subscription_type : null;
+  const limits = answer?.rate_limits;
+  if (!answer?.rate_limits_available || !limits) {
+    return { available: false, reason: '구독 한도가 없는 연결입니다. API 키로 연결했다면 쓴 만큼 따로 청구됩니다.', plan, windows: [] };
+  }
+  const when = (text) => { const ms = Date.parse(text ?? ''); return Number.isFinite(ms) ? ms : null; };
+  const used = (w) => { const n = w?.utilization_precise ?? w?.utilization; return typeof n === 'number' && Number.isFinite(n) ? Math.min(Math.max(n, 0), 100) : null; };
+  const windows = [];
+  for (const [id, label] of Object.entries(WINDOW_LABELS)) {
+    const usedPercent = used(limits[id]);
+    if (usedPercent != null) windows.push({ id, label, usedPercent, resetsAt: when(limits[id].resets_at) });
+  }
+  // Some plans count certain models against a weekly allowance of their own.
+  for (const row of Array.isArray(limits.model_scoped) ? limits.model_scoped : []) {
+    const usedPercent = used(row);
+    if (usedPercent != null && row.display_name) windows.push({ id: `model:${row.display_name}`, label: `주간 한도 (${row.display_name})`, usedPercent, resetsAt: when(row.resets_at) });
+  }
+  return windows.length ? { available: true, plan, windows } : { available: false, reason: '한도 정보를 받지 못했습니다.', plan, windows: [] };
+}
+
 export function createClaudeAdapter({ query } = {}) {
   return {
     id: 'claude',
     name: 'Claude',
     kind: 'claude',
-    capabilities: { approvals: true, questions: true, resume: true, streaming: true },
+    capabilities: { approvals: true, questions: true, resume: true, streaming: true, models: true, usage: true },
     detect: () => detectClaude(),
     createSession: (opts) => new ClaudeSession(opts, query),
+    listModels: async () => toModelList(await ask(query, (stream) => stream.supportedModels())),
+    async readUsage() {
+      try {
+        return toUsage(await ask(query, (stream) => {
+          // Claude Code marks this request experimental and says its name will change; without it there is simply no reading.
+          const read = stream.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET ?? stream.usage;
+          if (typeof read !== 'function') throw new Error('unsupported');
+          return read.call(stream, { skipBehaviors: true });
+        }));
+      } catch (e) {
+        return { available: false, reason: e?.message === 'unsupported' ? '이 버전의 Claude Code는 사용량을 알려 주지 않습니다.' : '사용량을 확인하지 못했습니다.', plan: null, windows: [] };
+      }
+    },
   };
 }
 
