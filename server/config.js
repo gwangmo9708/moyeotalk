@@ -24,6 +24,10 @@ export function loadConfig(argv = process.argv.slice(2), env = process.env) {
     rooms: path.join(dataDir, 'rooms'),
     avatars: path.join(dataDir, 'avatars'), // profile pictures the user chose for AIs
     run: path.join(dataDir, 'run'),
+    // Speech-to-text that never leaves this PC (optional): the whisper.cpp server program and the model it reads.
+    // Where either is missing, the window falls back to the browser's own speech recognition.
+    speechEngine: env.MOYEOTALK_SPEECH_ENGINE || path.join(env.LOCALAPPDATA || os.homedir(), 'Programs', 'MoyeotalkSpeech', 'Release', 'whisper-server.exe'),
+    speechModel: env.MOYEOTALK_SPEECH_MODEL || path.join(dataDir, 'speech', 'models', 'ggml-large-v3-turbo.bin'),
   };
   for (const dir of [path.dirname(paths.db), paths.logs, paths.rooms, paths.run]) fs.mkdirSync(dir, { recursive: true });
 

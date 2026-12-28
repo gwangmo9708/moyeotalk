@@ -10,6 +10,7 @@ import { UserError } from './hub.js';
 
 const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon', '.json': 'application/json; charset=utf-8', '.woff2': 'font/woff2' };
 const MAX_BODY = 1024 * 1024;
+const MAX_SPEECH = 1536 * 1024; // one stretch of speech: 30 seconds of 16 kHz, 16-bit sound is just under 1 MB
 
 class HttpError extends Error {
   constructor(status, message) { super(message); this.status = status; }
@@ -46,9 +47,11 @@ const EFFORT_NAMES = { none: '없음', minimal: '최소', low: '낮음', medium:
 /** Stands in when nothing can report models or usage (tests, or a build without that part). */
 /** Stands in when nothing keeps profile pictures (tests): every AI shows its drawn face. */
 const NO_AVATARS = { all: () => ({}), save: () => { throw new UserError('프로필 사진을 저장할 수 없습니다.'); }, remove: () => {} };
+/** Stands in when this PC has no speech program of its own: the window then uses the browser's recognition. */
+const NO_SPEECH = { status: () => ({ available: false }), warm: async () => {}, transcribe: async () => { throw new UserError('이 PC에는 음성 인식 프로그램이 없습니다.'); } };
 const NO_USAGE = { snapshot: () => ({}), refresh: async () => ({}), models: async () => ({ models: [] }) };
 
-export function createApp({ hub, config, token, rescan, choose = pickFolder, browse = openInBrowser, openLogin = async () => {}, usage = NO_USAGE, avatars = NO_AVATARS, log = () => {} }) {
+export function createApp({ hub, config, token, rescan, choose = pickFolder, browse = openInBrowser, openLogin = async () => {}, usage = NO_USAGE, avatars = NO_AVATARS, speech = NO_SPEECH, log = () => {} }) {
   const clients = new Set();
   let lastClientAt = Date.now();
 
@@ -70,20 +73,24 @@ export function createApp({ hub, config, token, rescan, choose = pickFolder, bro
     res.end(data);
   };
 
-  async function readJson(req) {
+  async function readBytes(req, limit) {
     let size = 0;
     const chunks = [];
     for await (const chunk of req) {
       size += chunk.length;
       // Past the limit the rest is read and thrown away, so the sender still gets a proper answer;
       // far past it, the connection is simply cut.
-      if (size > MAX_BODY * 16) { req.destroy(); throw new HttpError(413, '요청이 너무 큽니다.'); }
-      if (size <= MAX_BODY) chunks.push(chunk);
+      if (size > limit * 16) { req.destroy(); throw new HttpError(413, '요청이 너무 큽니다.'); }
+      if (size <= limit) chunks.push(chunk);
     }
-    if (size > MAX_BODY) throw new HttpError(413, '요청이 너무 큽니다.');
-    if (!chunks.length) return {};
+    if (size > limit) throw new HttpError(413, '요청이 너무 큽니다.');
+    return Buffer.concat(chunks);
+  }
+  async function readJson(req) {
+    const bytes = await readBytes(req, MAX_BODY);
+    if (!bytes.length) return {};
     try {
-      const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      const body = JSON.parse(bytes.toString('utf8'));
       if (!body || typeof body !== 'object' || Array.isArray(body)) throw new Error('not an object');
       return body;
     } catch {
@@ -113,7 +120,10 @@ export function createApp({ hub, config, token, rescan, choose = pickFolder, bro
   };
 
   const routes = [
-    ['GET', /^\/api\/state$/, () => ({ app: APP_NAME, theme: hub.theme(), avatars: avatars.all(), agents: hub.agents(), rooms: hub.rooms(), dataDir: config.dataDir, maxAutoTurns: config.maxAutoTurns })],
+    ['GET', /^\/api\/state$/, () => ({ app: APP_NAME, theme: hub.theme(), avatars: avatars.all(), agents: hub.agents(), rooms: hub.rooms(), manualRoomOrder: hub.manualRoomOrder(), speech: speech.status(), dataDir: config.dataDir, maxAutoTurns: config.maxAutoTurns })],
+    ['PATCH', /^\/api\/room-order$/, (_, body) => hub.setRoomOrder(body?.ids)],
+    // The user is about to speak: the speech program can load its model meanwhile. Nothing waits for it here.
+    ['POST', /^\/api\/speech\/warm$/, () => { Promise.resolve(speech.warm()).catch((e) => log(`speech warm-up failed: ${e?.message ?? e}`)); return {}; }],
     ['PATCH', /^\/api\/theme$/, (_, { theme }) => {
       hub.setTheme(theme);
       return { theme };
@@ -225,6 +235,12 @@ export function createApp({ hub, config, token, rescan, choose = pickFolder, bro
       const beat = setInterval(() => res.write(': ping\n\n'), 20_000);
       req.on('close', () => { clearInterval(beat); clients.delete(res); lastClientAt = Date.now(); });
       return;
+    }
+    // One stretch of recorded speech, as sound and not JSON. It goes to the speech program on this PC and nowhere else.
+    if (req.method === 'POST' && url.pathname === '/api/speech') {
+      if (!/^audio\/(wav|x-wav)$/.test(req.headers['content-type'] ?? '')) throw new HttpError(415, '소리 형식이 올바르지 않습니다.');
+      const { text } = await speech.transcribe(await readBytes(req, MAX_SPEECH));
+      return send(res, 200, { text: String(text ?? '') });
     }
     for (const [method, pattern, fn] of routes) {
       const m = method === req.method && pattern.exec(url.pathname);

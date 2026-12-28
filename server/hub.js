@@ -2,6 +2,9 @@
 // Adapters (docs/adapter-contract.md) talk to the AI programs; this file decides when they speak.
 import fs from 'node:fs';
 import path from 'node:path';
+import { addressees } from './addressing.js';
+
+export { addressees };
 
 export const PERMISSION_MODES = ['readonly', 'ask', 'auto'];
 const THEMES = ['system', 'light', 'dark'];
@@ -14,7 +17,6 @@ const CATCH_UP_MESSAGES = 80;
 const CATCH_UP_CHARS = 60_000;
 const PASS = /^\[\s*패스\s*\]$/;
 const HANDOFF = /^@(\S+?)\s*전달\s*[:：]\s*(\S[\s\S]*)$/;
-const ALL = ['@모두', '@전체', '@all', '@everyone'];
 
 export class UserError extends Error {}
 
@@ -30,14 +32,6 @@ export function josa(name, afterConsonant, afterVowel) {
 export function workspaceName(name, id) {
   const safe = name.replace(/[<>:"/\\|?*\u0000-\u001f]/g, ' ').replace(/\s+/g, ' ').trim().replace(/[. ]+$/, '').slice(0, 40);
   return `${safe || '대화방'}-${id.slice(0, 6)}`;
-}
-
-/** Which members a user's message is addressed to: the ones it @mentions, or everyone when it names nobody. */
-export function addressees(text, members) {
-  const lower = text.toLowerCase();
-  if (ALL.some((a) => lower.includes(a))) return members.map((m) => m.id);
-  const named = members.filter((m) => lower.includes(`@${m.name.toLowerCase()}`) || lower.includes(`@${m.id.toLowerCase()}`));
-  return (named.length ? named : members).map((m) => m.id);
 }
 
 /** A hand-off counts only as the last line of a reply, written "@이름 전달: 내용". */
@@ -115,7 +109,8 @@ export function createHub({ db, config, adapters, log = () => {}, onTurnEnd = ()
       `- 권한: ${MODE_TEXT[room.permissionMode]}`,
       '- 사용자가 정해야 할 일은 추측하지 말고 물어보세요.',
       '- 다른 AI에게 일을 넘길 때만, 답의 맨 마지막 줄에 정확히 "@이름 전달: 넘길 내용" 형식으로 쓰세요. 이 형식일 때만 그 AI가 호출됩니다.',
-      '- 다른 AI가 이미 충분히 답했고 덧붙일 말이 없으면 "[패스]"라고만 답하세요.',
+      '- 사용자가 이름을 불러 지목한 AI만 차례를 받습니다. 차례가 왔는데 사용자가 분명히 다른 AI에게만 한 말이면 "[패스]"라고만 답하세요.',
+      '- 다른 AI가 이미 충분히 답했고 덧붙일 말이 없을 때도 "[패스]"라고만 답하세요.',
       '- 다른 AI의 의견에 무조건 동의하지 말고, 문제가 보이면 근거와 함께 말하세요.',
     ].join('\n');
   }
@@ -398,6 +393,18 @@ export function createHub({ db, config, adapters, log = () => {}, onTurnEnd = ()
 
   // ---- public API ----
 
+  // A null order keeps the original most-recent-first behavior until the first move.
+  const roomOrder = () => db.getSetting('roomOrder', null);
+  function orderedRooms() {
+    const rooms = db.listRooms();
+    const ids = roomOrder();
+    if (ids) {
+      const rank = new Map(ids.map((id, i) => [id, i]));
+      rooms.sort((a, b) => (rank.get(a.id) ?? -1) - (rank.get(b.id) ?? -1));
+    }
+    return rooms;
+  }
+
   return {
     subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
     theme() {
@@ -411,7 +418,21 @@ export function createHub({ db, config, adapters, log = () => {}, onTurnEnd = ()
     },
     agents: () => agents,
     setAgents(list) { agents = list; emit('agents', { agents }); },
-    rooms: () => db.listRooms().map(roomView),
+    rooms: () => orderedRooms().map(roomView),
+    manualRoomOrder: () => roomOrder() !== null,
+    setRoomOrder(ids) {
+      const recent = db.listRooms().map(r => r.id);
+      if (ids !== null) {
+        const remaining = new Set(recent);
+        if (!Array.isArray(ids) || ids.length !== recent.length || !ids.every(id => remaining.delete(id))) {
+          throw new UserError('대화방 목록이 바뀌었습니다. 순서를 다시 정해 주세요.');
+        }
+      }
+      db.setSetting('roomOrder', ids);
+      const order = { ids: ids ?? recent, manual: ids !== null };
+      emit('room.order', order);
+      return order;
+    },
     room: (id) => roomView(needRoom(id)),
     messages: (roomId, opts) => { needRoom(roomId); return db.listMessages(roomId, opts); },
     /** True while any AI is working or waiting on the user, in any room. */
@@ -431,6 +452,8 @@ export function createHub({ db, config, adapters, log = () => {}, onTurnEnd = ()
         db.updateRoom(room.id, { cwd: dir });
       }
       for (const id of ids) db.joinMember(room.id, id);
+      const order = roomOrder();
+      if (order) db.setSetting('roomOrder', [room.id, ...order]);
       notice(room.id, `대화방을 만들고 ${ids.map(nameOf).join(', ')}님을 초대했습니다.`);
       pushRoom(room.id);
       return roomView(db.getRoom(room.id));
@@ -473,6 +496,8 @@ export function createHub({ db, config, adapters, log = () => {}, onTurnEnd = ()
           runtimes.delete(roomId);
         }
         db.deleteRoom(roomId);
+        const order = roomOrder();
+        if (order) db.setSetting('roomOrder', order.filter(id => id !== roomId));
       } finally {
         deleting.delete(roomId);
       }

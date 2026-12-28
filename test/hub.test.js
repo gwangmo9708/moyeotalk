@@ -94,6 +94,29 @@ test('without a mention every AI answers in turn, and the later one sees the ear
   t.cleanup();
 });
 
+test('calling an AI by name, without @, gives the turn to that AI alone', async () => {
+  const claude = scripted('claude', 'Claude', reply('Claude의 답'));
+  const codex = scripted('codex', 'Codex', reply('Codex의 답'));
+  const t = setup([claude, codex]);
+  const room = t.hub.createRoom({ name: '지목', memberIds: ['claude', 'codex'] });
+  t.hub.postMessage(room.id, '클로드만 대답해 봐');
+  await t.idle();
+  assert.deepEqual(t.texts(room.id), ['user: 클로드만 대답해 봐', 'claude: Claude의 답']);
+  assert.equal(codex.prompts.length, 0, 'Codex is not started at all, so it never shows as typing');
+  assert.ok(!t.events.some((e) => e.type === 'room.status' && e.status.codex !== 'idle'), 'Codex was never queued');
+
+  t.hub.postMessage(room.id, '코덱스 너는 왜 대답 하려다가 말아. 뭐야?');
+  await t.idle();
+  assert.equal(claude.prompts.length, 1, 'Claude stays out of a question put to Codex');
+  assert.match(codex.prompts[0], /사용자: 클로드만 대답해 봐[\s\S]*Claude: Claude의 답[\s\S]*사용자: 코덱스 너는 왜/, 'Codex catches up on what it sat out');
+
+  t.hub.postMessage(room.id, '클로드가 방금 한 말 다들 어떻게 생각해?');
+  await t.idle();
+  assert.equal(claude.prompts.length, 2, 'a name that is only the topic still goes to everyone');
+  assert.equal(codex.prompts.length, 2);
+  t.cleanup();
+});
+
 test('hand-offs call the named AI, and stop after the limit', async () => {
   const claude = scripted('claude', 'Claude', reply('내 차례 끝.\n@Codex 전달: 이어서 해 줘'));
   const codex = scripted('codex', 'Codex', reply('받았어.\n@Claude 전달: 다시 네 차례'));

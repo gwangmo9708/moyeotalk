@@ -11,6 +11,7 @@ import { detectAll } from './detect.js';
 import { createHub } from './hub.js';
 import { openLogin, setupFor } from './setup.js';
 import { createAvatarStore } from './avatars.js';
+import { createSpeech } from './speech.js';
 import { createUsageService } from './usage.js';
 import { getAdapters } from './adapters/index.js';
 
@@ -101,7 +102,9 @@ usage = createUsageService({
   onChange: (snapshot) => app.broadcast('usage', { usage: snapshot }),
   log,
 });
-const app = createApp({ hub, config, token, rescan, openLogin, usage, avatars: createAvatarStore({ dir: config.avatars }), log });
+// Speech recognition on this PC, where its program and model are installed.
+const speech = createSpeech({ engine: config.speechEngine, model: config.speechModel, pidFile: path.join(config.run, 'speech.pid'), log });
+const app = createApp({ hub, config, token, rescan, openLogin, usage, avatars: createAvatarStore({ dir: config.avatars }), speech, log });
 
 let closing = false;
 async function shutdown(reason) {
@@ -109,7 +112,7 @@ async function shutdown(reason) {
   closing = true;
   log(`stopping: ${reason}`);
   try { if (JSON.parse(fs.readFileSync(runFile, 'utf8')).pid === process.pid) fs.rmSync(runFile, { force: true }); } catch { /* already gone */ }
-  await Promise.race([hub.shutdown(), new Promise((r) => setTimeout(r, 5000))]);
+  await Promise.race([Promise.all([hub.shutdown(), Promise.resolve(speech.stop()).catch(() => {})]), new Promise((r) => setTimeout(r, 5000))]);
   await Promise.race([app.close(), new Promise((r) => setTimeout(r, 2000))]);
   db.close();
   process.exit(0);
@@ -119,9 +122,19 @@ process.on('SIGTERM', () => shutdown('SIGTERM'));
 process.on('uncaughtException', (e) => log(`uncaught: ${e?.stack ?? e}`));
 process.on('unhandledRejection', (e) => log(`unhandled: ${e?.stack ?? e}`));
 
-app.server.on('error', (e) => { console.error(`모여톡을 시작하지 못했습니다: ${e.message}`); process.exit(1); });
-app.server.listen(config.port, '127.0.0.1', async () => {
+// The browser remembers "allow the microphone" per address, and the address includes the port. So the port stays the
+// same from one start to the next where it can; when another program has taken it, any free port will do.
+const remembered = config.port ? 0 : Number(db.getSetting('port', 0)) || 0;
+let retried = false;
+app.server.on('error', (e) => {
+  if (e.code === 'EADDRINUSE' && remembered && !retried) { retried = true; app.server.listen(0, '127.0.0.1'); return; }
+  console.error(`모여톡을 시작하지 못했습니다: ${e.message}`);
+  process.exit(1);
+});
+app.server.listen(config.port || remembered, '127.0.0.1');
+app.server.once('listening', async () => {
   const { port } = app.server.address();
+  if (!config.port) db.setSetting('port', port);
   const url = `http://127.0.0.1:${port}/?t=${token}`;
   fs.writeFileSync(runFile, JSON.stringify({ pid: process.pid, port, token, startedAt: Date.now() }));
   log(`started on port ${port}, data in ${config.dataDir}`);

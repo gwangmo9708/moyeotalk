@@ -1,6 +1,9 @@
 // 모여톡 chat window. The server holds the truth; this file draws it and sends what the user does.
 import { renderMarkdown } from './markdown.js';
 import { HELP } from './help.js';
+import { bindRoomOrder } from './room-order.js';
+import { createDictation, QUIET_MS, MAX_LISTEN_MS } from './dictation.js';
+import { createWhisperRecognition } from './whisper-recognition.js';
 
 // ---------- small helpers ----------
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -25,8 +28,12 @@ const ICONS = {
   people: '<path d="M8 11a3 3 0 1 0 0-6 3 3 0 0 0 0 6Zm8 0a3 3 0 1 0 0-6 3 3 0 0 0 0 6ZM2.5 18.5c0-2.6 2.5-4.5 5.5-4.5s5.5 1.9 5.5 4.5M14.5 14.2c.5-.1 1-.2 1.5-.2 3 0 5.5 1.9 5.5 4.5"/>',
   folder: '<path d="M3 7.5A2.5 2.5 0 0 1 5.5 5h3.6l2 2h7.4A2.5 2.5 0 0 1 21 9.5v7a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 3 16.5z"/>',
   send: '<path d="M12 19V6m0 0-5.5 5.5M12 6l5.5 5.5"/>',
+  mic: '<rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10v1a7 7 0 0 0 14 0v-1M12 18v4m-3 0h6"/>',
+  stop: '<rect x="5" y="5" width="14" height="14" rx="2.5" fill="currentColor" stroke="none"/>',
+  pointer: '<path d="M19 19 6 6M6 6v9M6 6h9"/>',
   close: '<path d="m6 6 12 12M18 6 6 18"/>',
   back: '<path d="m14 6-6 6 6 6"/>',
+  arrowLeft: '<path d="M20 12H4m7-7-7 7 7 7"/>',
   down: '<path d="m6 9 6 6 6-6"/>',
   camera: '<path d="M4 8h3l1.5-2h7L17 8h3v11H4z"/><circle cx="12" cy="13" r="3.2"/>',
   yes: '<path d="m5 12.5 4.5 4.5L19 7.5"/>',
@@ -94,6 +101,13 @@ async function api(method, url, body) {
   if (!res.ok) throw new Error(data.error || '요청을 처리하지 못했습니다.');
   return data;
 }
+/** One stretch of recorded speech goes to the speech program on this PC; what comes back is what it heard. */
+async function hear(wav) {
+  const res = await fetch('/api/speech', { method: 'POST', headers: { Authorization: `Bearer ${TOKEN}`, 'Content-Type': 'audio/wav' }, body: wav });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || '받아 적지 못했습니다.');
+  return data.text ?? '';
+}
 function toast(text, kind = '') {
   const el = h('div', { class: `toast ${kind}` }, text);
   $('#toasts').append(el);
@@ -139,14 +153,16 @@ const shortTime = (ms) => (sameDay(ms, Date.now()) ? timeOf(ms) : new Date(ms).t
 // ---------- state ----------
 const state = {
   agents: [],
-  rooms: [], // newest activity first, as the server sends them
+  rooms: [],
+  manualRoomOrder: false,
+  speech: { available: false }, // true where this PC has its own speech program, so no sound leaves it
   current: null, // room id
   messages: [], // of the current room, oldest first
   hasMore: false,
   drawer: false,
   setup: null, // the "get your AIs ready" screen: null = show it only while no AI is ready, true = shown, false = put away
   help: false, // the "how to use" screen
-  helpFrom: null, // the room that was open when it was asked for, to go back to
+  guideHistory: [], // Return points for AI readiness and help, cleared on entering a room.
   moreAi: false, // whether the optional AIs are unfolded on that screen
   usage: {}, // agent id -> how much of its plan is used, as the server last read it
   avatars: {}, // agent id -> the picture the user chose for it (a data: address); none means its drawn face
@@ -318,8 +334,29 @@ function modelPicker(r, agentId) {
 }
 
 // ---------- sidebar ----------
+const roomList = $('#room-list');
+function applyRoomOrder({ ids, manual }) {
+  const rank = new Map(ids.map((id, i) => [id, i]));
+  state.manualRoomOrder = manual;
+  state.rooms.sort((a, b) => (rank.get(a.id) ?? -1) - (rank.get(b.id) ?? -1));
+  renderRooms();
+}
+const saveRoomOrder = guard(async ids => {
+  const order = await api('PATCH', '/api/room-order', { ids });
+  applyRoomOrder(order);
+});
+const draggingRoom = bindRoomOrder(roomList, { save: saveRoomOrder, redraw: renderRooms });
+$('#room-sort-reset').addEventListener('click', () => saveRoomOrder(null));
+
 function renderRooms() {
-  const list = $('#room-list');
+  if (draggingRoom()) return;
+  const list = roomList;
+  const focused = document.activeElement?.dataset.roomId;
+  const sortable = state.rooms.length > 1;
+  $('#room-sort').hidden = !sortable;
+  $('#room-sort-mode').textContent = state.manualRoomOrder ? '직접 정한 순서' : '최근 대화순';
+  $('#room-sort-hint').hidden = state.manualRoomOrder;
+  $('#room-sort-reset').hidden = !state.manualRoomOrder;
   if (!state.rooms.length) {
     fill(list, h('p', { class: 'list-empty' }, '아직 대화방이 없습니다.'));
   } else {
@@ -327,12 +364,16 @@ function renderRooms() {
       const busy = Object.entries(r.status).find(([, s]) => s === 'waiting') ?? Object.entries(r.status).find(([, s]) => s === 'working');
       let preview = h('span', { class: 'room-preview' }, r.last ? `${r.last.sender === 'user' ? '' : `${agentName(r.last.sender)}: `}${r.last.text}` : '대화를 시작해 보세요');
       if (busy) preview = h('span', { class: `room-preview ${busy[1] === 'waiting' ? 'needs-you' : 'live'}` }, busy[1] === 'waiting' ? `${josa(agentName(busy[0]), '이', '가')} 내 응답을 기다려요` : `${josa(agentName(busy[0]), '이', '가')} 답하는 중…`);
-      return h('button', { class: 'room-item', type: 'button', 'aria-current': r.id === state.current ? 'true' : null, onclick: () => openRoom(r.id) },
+      return h('button', { class: 'room-item', type: 'button', dataset: { roomId: r.id },
+        'aria-keyshortcuts': sortable ? 'Alt+ArrowUp Alt+ArrowDown' : null,
+        'aria-current': r.id === state.current ? 'true' : null, onclick: () => openRoom(r.id) },
         cluster(r),
         h('span', { class: 'room-text' },
           h('span', { class: 'room-top' }, h('span', { class: 'room-name' }, r.name), r.last && h('span', { class: 'room-time' }, shortTime(r.last.at))),
-          h('span', { class: 'room-bottom' }, preview, r.unread > 0 && r.id !== state.current && h('span', { class: 'badge' }, r.unread > 99 ? '99+' : r.unread))));
+          h('span', { class: 'room-bottom' }, preview, r.unread > 0 && r.id !== state.current && h('span', { class: 'badge' }, r.unread > 99 ? '99+' : r.unread))),
+        sortable && h('span', { class: 'room-grip', 'aria-hidden': 'true', title: '끌어서 순서 변경 · Alt + ↑ 또는 ↓' }));
     }));
+    if (focused) list.querySelector('[data-room-id="' + CSS.escape(focused) + '"]')?.focus({ preventScroll: true });
   }
   const ready = state.agents.filter(isReady);
   fill($('#agent-summary'), ...ready.slice(0, 5).map((a) => avatar(a.id, { size: 'small' })), h('span', {}, ready.length ? `AI ${ready.length}개 준비됨` : '준비된 AI 없음'));
@@ -344,12 +385,15 @@ function renderRooms() {
 
 // ---------- chat: skeleton ----------
 function renderMain() {
+  releaseMicrophone();
+  dictation = null;
   const r = room();
   const main = $('#main');
   if (r) { state.setup = false; state.help = false; }
   else if (state.setup === null && state.agents.length && !state.agents.some(isReady)) state.setup = true; // first run: lead with the guide
   $('#app').dataset.view = r || state.setup || state.help ? 'chat' : 'list';
   $('#help-open').setAttribute('aria-current', String(!r && state.help));
+  $('#setup-open').setAttribute('aria-current', String(!r && state.setup));
   if (!r && state.help) {
     renderHelp(main);
     renderDrawer();
@@ -375,16 +419,19 @@ function renderMain() {
     renderDrawer();
     return;
   }
-  const input = h('textarea', { id: 'input', rows: 1, placeholder: '메시지 입력 (@로 AI 지정, Shift+Enter로 줄바꿈)', 'aria-label': '메시지', oninput: onInput, onkeydown: onKey });
+  const input = h('textarea', { id: 'input', rows: 1, placeholder: '메시지 입력 (이름을 부르면 그 AI만 답변, Shift+Enter로 줄바꿈)', 'aria-label': '메시지', oninput: onInput, onkeydown: onKey });
+  const voice = voiceControls(input);
+  dictation = voice.controller;
   fill(main, 
     h('header', { class: 'chat-head', id: 'chat-head' }),
     h('div', { class: 'scroll-wrap' },
       h('div', { class: 'messages', id: 'messages', onscroll: onScroll }),
       h('button', { class: 'jump', id: 'jump', type: 'button', hidden: true, onclick: () => scrollDown(true) }, '새 메시지 보기')),
     h('div', { class: 'typing', id: 'typing' }),
+    voice.status,
     h('form', { class: 'composer', onsubmit: (e) => { e.preventDefault(); sendMessage(); } },
       h('div', { class: 'mention-menu', id: 'mention-menu', hidden: true }),
-      input,
+      input, voice.button,
       h('button', { class: 'btn btn-primary', id: 'send', type: 'submit', disabled: true, 'aria-label': '보내기', style: 'width:40px;padding:0;border-radius:12px' }, icon('send'))));
   renderHead();
   renderMessages();
@@ -405,12 +452,48 @@ function leaveRoom() {
   state.current = null;
   state.drawer = false;
 }
-function openSetup() {
+// A usage row, the AI readiness button and an installation link all open the same page.
+// Refreshing it or selecting another AI there must not replace the way back.
+function openGuide(page, newRoom) {
+  if (state[page] && !newRoom) return;
+  const from = { newRoom, roomId: state.current, drawer: state.drawer, drawerTop: $('#drawer').scrollTop,
+    setup: Boolean(state.setup), help: state.help, top: $('.setup')?.scrollTop ?? 0 };
+  const input = $('#input');
+  if (input) {
+    from.selection = [input.selectionStart, input.selectionEnd, input.selectionDirection];
+    const messages = $('#messages');
+    if (messages.scrollHeight - messages.scrollTop - messages.clientHeight > 1) {
+      const top = messages.getBoundingClientRect().top;
+      const first = [...messages.querySelectorAll('[data-seq]')].find(el => el.getBoundingClientRect().bottom > top);
+      if (first) from.anchor = { seq: Number(first.dataset.seq), offset: first.getBoundingClientRect().top - top };
+    }
+  }
+  state.guideHistory.push(from);
   leaveRoom();
-  state.help = false;
-  state.setup = true;
+  state.help = page === 'help';
+  state.setup = page === 'setup';
   renderRooms();
   renderMain();
+  $('.guide-back')?.focus({ preventScroll: true });
+}
+function closeGuide() {
+  const opener = state.help ? $('#help-open') : $('#setup-open');
+  const from = state.guideHistory.pop();
+  state.help = from?.help ?? false;
+  state.setup = from?.setup ?? false;
+  if (from?.roomId && state.rooms.some(r => r.id === from.roomId)) {
+    openRoom(from.roomId, from);
+  } else {
+    renderRooms();
+    renderMain();
+    const guide = $('.setup');
+    if (guide) guide.scrollTop = from?.top ?? 0;
+    ($('.guide-back') ?? opener).focus({ preventScroll: true });
+  }
+  if (from?.newRoom) showNewRoom(from.newRoom);
+}
+function openSetup({ newRoom } = {}) {
+  openGuide('setup', newRoom);
   recheck({ quiet: true });
 }
 let checking = false;
@@ -476,21 +559,30 @@ function setupCard(a) {
       h('li', { class: step === 'ready' || i < at ? 'done' : i === at ? 'now' : '', 'aria-current': i === at && step !== 'ready' ? 'step' : null }, label))),
     h('div', { class: 'setup-body' }, body));
 }
+// Both guides keep the same way back in view, even after a status refresh.
+function renderGuide(main, page, title, intro, ...content) {
+  const top = main.querySelector(`.setup.${page}`)?.scrollTop ?? 0;
+  const refocus = document.activeElement?.classList.contains('guide-back');
+  const back = h('button', { id: page === 'help' ? 'help-back' : 'setup-back', class: 'btn btn-line guide-back',
+    type: 'button', 'aria-label': '뒤로 가기', 'aria-keyshortcuts': 'Escape', title: '뒤로 가기 (Esc)', onclick: closeGuide },
+    icon('arrowLeft'), h('span', {}, '뒤로'));
+  const view = h('div', { class: `setup ${page}` }, h('div', { class: 'setup-inner' },
+    h('header', { class: 'setup-bar' }, back, h('h2', {}, title)),
+    h('p', { class: 'setup-lead' }, intro), ...content));
+  fill(main, view);
+  view.scrollTop = top;
+  if (refocus) back.focus({ preventScroll: true });
+}
 function renderSetup(main) {
-  const top = main.querySelector('.setup')?.scrollTop ?? 0;
   const anyReady = state.agents.some(isReady);
   // The AIs people usually start with come first; the rest stay folded unless one of them is already here.
   const lead = state.agents.filter((a) => !a.setup?.optional || a.installed);
   const more = state.agents.filter((a) => a.setup?.optional && !a.installed);
   const waiting = state.agents.some((a) => !a.setup?.optional && !isReady(a));
-  const view = h('div', { class: 'setup' }, h('div', { class: 'setup-inner' },
-    h('header', { class: 'setup-head' },
-      h('button', { class: 'icon-btn back', type: 'button', 'aria-label': '대화방 목록', onclick: () => { state.setup = false; renderRooms(); renderMain(); } }, icon('back')),
-      h('div', {},
-        h('h2', {}, anyReady ? 'AI 준비 상태' : '먼저 AI를 준비해 주세요'),
-        h('p', {}, anyReady
-          ? '준비된 AI는 바로 대화방에 초대할 수 있습니다. 다른 AI를 더 쓰려면 아래 안내를 따라 주세요.'
-          : '모여톡은 이 PC에 설치된 AI 프로그램과 대화합니다. 아래에서 하나만 준비해도 시작할 수 있습니다.'))),
+  renderGuide(main, 'readiness', anyReady ? 'AI 준비 상태' : '먼저 AI를 준비해 주세요',
+    anyReady
+      ? '준비된 AI는 바로 대화방에 초대할 수 있습니다. 다른 AI를 더 쓰려면 아래 안내를 따라 주세요.'
+      : '모여톡은 이 PC에 설치된 AI 프로그램과 대화합니다. 아래에서 하나만 준비해도 시작할 수 있습니다.',
     lead.map(setupCard),
     more.length ? h('details', { class: 'more-ai', open: state.moreAi, ontoggle: (e) => { state.moreAi = e.target.open; } },
       h('summary', {}, `다른 AI도 초대할 수 있습니다 (${more.map((a) => a.name).join(', ')})`),
@@ -503,27 +595,12 @@ function renderSetup(main) {
           e.target.disabled = true;
           try { state.usage = (await api('POST', '/api/usage/refresh')).usage; toast('남은 사용량을 다시 읽었습니다'); } finally { renderRooms(); if (!state.current && state.setup) renderMain(); }
         }) }, '사용량 새로 읽기')),
-      waiting && h('p', { class: 'setup-note' }, '설치나 로그인을 마치고 이 창으로 돌아오면 자동으로 다시 확인합니다. 그래도 바뀌지 않으면 모여톡을 닫았다가 다시 실행해 주세요.'))));
-  fill(main, view);
-  view.scrollTop = top;
+      waiting && h('p', { class: 'setup-note' }, '설치나 로그인을 마치고 이 창으로 돌아오면 자동으로 다시 확인합니다. 그래도 바뀌지 않으면 모여톡을 닫았다가 다시 실행해 주세요.')));
 }
 
 // ---------- how to use: what a room can do, and what each part of the screen is for ----------
 function openHelp() {
-  if (!state.current && state.help) return;
-  state.helpFrom = state.current;
-  leaveRoom();
-  state.help = true;
-  renderRooms();
-  renderMain();
-}
-function closeHelp() {
-  state.help = false;
-  const back = state.rooms.some((r) => r.id === state.helpFrom) ? state.helpFrom : null;
-  state.helpFrom = null;
-  if (back) return openRoom(back);
-  renderRooms();
-  renderMain();
+  openGuide('help');
 }
 const MARKS = { yes: '됩니다', some: '조건이 있습니다', no: '안 됩니다' };
 /** One piece of the guide. The words live in help.js; this only decides how each kind of piece looks. */
@@ -542,18 +619,10 @@ function helpBlock(b) {
   return null;
 }
 function renderHelp(main) {
-  const top = main.querySelector('.help')?.scrollTop ?? 0; // a redraw (an AI's state changed) must not lose the reader's place
-  const from = state.rooms.find((r) => r.id === state.helpFrom);
-  const view = h('div', { class: 'setup help' }, h('div', { class: 'setup-inner help-inner' },
-    h('header', { class: 'setup-head' },
-      h('button', { class: 'icon-btn back', type: 'button', 'aria-label': '대화방 목록', onclick: () => { state.help = false; state.helpFrom = null; renderRooms(); renderMain(); } }, icon('back')),
-      h('div', { style: 'flex:1;min-width:0' }, h('h2', {}, HELP.title), h('p', {}, HELP.lead)),
-      h('button', { class: 'btn btn-line btn-small help-close', type: 'button', title: from ? `"${from.name}" 방으로 돌아가기` : null, onclick: closeHelp }, from ? `"${from.name.length > 14 ? `${from.name.slice(0, 13)}…` : from.name}" 방으로 돌아가기` : '닫기')),
+  renderGuide(main, 'help', HELP.title, HELP.lead,
     h('nav', { class: 'help-nav', 'aria-label': '안내 목차' }, HELP.sections.map((s) =>
       h('button', { type: 'button', onclick: () => $(`#help-${s.id}`)?.scrollIntoView({ block: 'start' }) }, s.title))),
-    HELP.sections.map((s) => h('section', { class: 'help-section', id: `help-${s.id}` }, h('h3', {}, s.title), s.blocks.map(helpBlock)))));
-  fill(main, view);
-  view.scrollTop = top;
+    HELP.sections.map((s) => h('section', { class: 'help-section', id: `help-${s.id}` }, h('h3', {}, s.title), s.blocks.map(helpBlock))));
 }
 
 function renderHead() {
@@ -769,15 +838,16 @@ function onMessageDelta({ roomId, seq, text }) {
 }
 
 let loadingOlder = false;
-async function onScroll() {
-  const el = $('#messages');
+async function onScroll(event) {
+  const el = event.currentTarget;
+  if (el !== $('#messages')) return;
   if (nearBottom()) $('#jump').hidden = true;
   if (el.scrollTop > 80 || !state.hasMore || loadingOlder || !state.messages.length) return;
   loadingOlder = true;
   try {
     const roomId = state.current;
     const { messages } = await api('GET', `/api/rooms/${roomId}/messages?before=${state.messages[0].seq}&limit=80`);
-    if (roomId !== state.current) return;
+    if (el !== $('#messages')) return;
     state.hasMore = messages.length === 80;
     const before = el.scrollHeight;
     state.messages = [...messages, ...state.messages];
@@ -795,29 +865,145 @@ function markRead() {
 }
 
 const drafts = new Map(); // room id -> text typed but not sent
-async function loadMessages(id) {
+async function loadMessages(id, anchor) {
+  const el = $('#messages');
   const { messages } = await api('GET', `/api/rooms/${id}/messages?limit=80`);
-  if (state.current !== id) return;
+  if (el !== $('#messages')) return;
+  // A reader may have paged back past the latest 80 messages before opening the guide.
+  let hasMore = messages.length === 80;
+  while (anchor && hasMore && messages[0].seq > anchor.seq) {
+    const older = await api('GET', `/api/rooms/${id}/messages?before=${messages[0].seq}&limit=80`);
+    if (el !== $('#messages')) return;
+    messages.unshift(...older.messages);
+    hasMore = older.messages.length === 80;
+  }
   // Anything that arrived while loading is already on screen; the loaded history goes in front of it.
   const loaded = new Set(messages.map((m) => m.seq));
   state.messages = [...messages, ...state.messages.filter((m) => !loaded.has(m.seq))];
-  state.hasMore = messages.length === 80;
+  state.hasMore = hasMore;
   renderMessages();
+  const first = anchor && nodeOf(anchor.seq);
+  if (first) {
+    el.scrollTop += first.getBoundingClientRect().top - el.getBoundingClientRect().top - anchor.offset;
+    $('#jump').hidden = nearBottom();
+  }
   markRead();
 }
-const openRoom = guard(async (id) => {
+const openRoom = guard(async (id, from) => {
   const typed = $('#input');
   if (typed && state.current) drafts.set(state.current, typed.value);
+  state.guideHistory.length = 0;
+  if (from) state.drawer = from.drawer;
   state.current = id;
   state.messages = [];
   state.hasMore = false;
   renderRooms();
   renderMain(); // the message box belongs to the new room from this moment, so nothing typed can go to the wrong one
-  await loadMessages(id);
+  if (from?.selection) $('#input').setSelectionRange(...from.selection);
+  if (from?.drawer) $('#drawer').scrollTop = from.drawerTop;
+  await loadMessages(id, from?.anchor);
 });
 
 // ---------- composer ----------
 let mention = null; // { start, items, index }
+let dictation = null;
+let voiceIntroduced = false;
+
+// Also release the microphone before any future spoken playback. Never restart it automatically.
+function releaseMicrophone(options) {
+  dictation?.release(options);
+}
+
+// The browser asks "may this window use the microphone?" in a small box of its own at the top left of the window,
+// where it is easy to miss. While that question is open, the middle of the window says where to look.
+let micGuide = null;
+function hideMicGuide() {
+  clearTimeout(micGuide?.timer);
+  micGuide?.el?.remove();
+  micGuide = null;
+}
+function showMicGuide(onCancel) {
+  hideMicGuide();
+  const guide = micGuide = {};
+  const show = () => {
+    if (micGuide !== guide) return;
+    guide.el = h('div', { class: 'overlay mic-guide' },
+      h('div', { class: 'modal modal-narrow', role: 'alertdialog', 'aria-label': '마이크 허용' },
+        h('div', { class: 'modal-head' },
+          h('div', { class: 'mic-guide-arrow', 'aria-hidden': 'true' }, icon('pointer', 44)),
+          h('h3', {}, '창 왼쪽 위에서 "허용"을 눌러 주세요'),
+          h('p', {}, '이 창의 왼쪽 위에 마이크를 써도 되는지 묻는 작은 창이 떠 있습니다. 거기서 "허용"을 누르면 바로 듣기 시작합니다.'),
+          h('p', {}, '계속 허용하는 쪽을 고르면 다음부터는 묻지 않습니다.')),
+        h('div', { class: 'modal-foot' }, h('button', { class: 'btn btn-line', type: 'button', onclick: onCancel }, '음성 입력 취소'))));
+    $('#modal-root').append(guide.el);
+  };
+  // Already allowed: listening starts within a moment and there is nothing to point at.
+  const late = () => { guide.timer = setTimeout(show, 700); };
+  const asked = navigator.permissions?.query?.({ name: 'microphone' });
+  if (asked) asked.then((p) => { if (p.state === 'prompt') show(); else if (p.state !== 'granted') late(); }, late); else late();
+}
+
+function voiceControls(input) {
+  const label = h('span', { role: 'status' });
+  const cancel = h('button', { type: 'button', onclick: () => {
+    controller.cancel();
+    status.hidden = true;
+    input.focus();
+  } }, '취소');
+  const status = h('div', { id: 'voice-status', class: 'voice-status', hidden: true }, label, cancel);
+  const button = h('button', { type: 'button', class: 'icon-btn voice-button', id: 'mic', title: '음성 입력',
+    'aria-label': '음성 입력', 'aria-pressed': 'false', onclick: toggle }, icon('mic', 22));
+  const messages = {
+    starting: '마이크 연결 중… 창 왼쪽 위에 허용할지 묻는 창이 뜨면 "허용"을 눌러 주세요.',
+    listening: `듣는 중 · 틀린 글은 바로 고쳐도 돼요. 완료를 누르거나 ${QUIET_MS / 1000}초간 말이 없으면 꺼져요.`,
+    stopping: '마이크를 끄고 마지막 말을 정리하고 있어요…',
+  };
+  // With a speech program on this PC, the sound is written down here; otherwise the browser's own recognition is used.
+  const local = state.speech.available;
+  const controller = createDictation(input, (phase, error) => {
+    if (phase === 'starting') showMicGuide(() => { controller.cancel(); status.hidden = true; input.focus(); });
+    else hideMicGuide();
+    resizeInput(input);
+    $('#send').disabled = controller.active || !input.value.trim();
+    if (controller.active) input.scrollTop = input.scrollHeight;
+    if (status.dataset.phase === phase && !error) return;
+    status.dataset.phase = phase;
+    status.hidden = !controller.active && !error;
+    label.textContent = error ? error + ' 입력창에서 Windows 키와 H를 함께 눌러도 받아쓸 수 있어요.' : messages[phase] ?? '';
+    cancel.textContent = error ? '닫기' : '취소';
+    button.disabled = phase === 'stopping';
+    button.title = controller.active ? '음성 입력 완료' : '음성 입력';
+    button.setAttribute('aria-label', button.title);
+    button.setAttribute('aria-pressed', String(controller.active));
+    fill(button, ...(controller.active ? [icon('stop', 16), '완료'] : [icon('mic', 22)]));
+  }, local ? createWhisperRecognition({ transcribe: hear }) : undefined);
+  function begin() {
+    if (!input.isConnected || dictation !== controller) return;
+    closeMention();
+    input.focus();
+    if (local) api('POST', '/api/speech/warm').catch(() => {}); // the model loads while the user takes a breath
+    controller.start();
+  }
+  function toggle() {
+    if (controller.active) {
+      controller.stop();
+      input.focus();
+    } else if (voiceIntroduced || !controller.supported) begin();
+    else modal(close => h('div', { class: 'modal modal-narrow', role: 'dialog', 'aria-modal': 'true', 'aria-label': '음성 입력' },
+      h('div', { class: 'modal-head' }, h('h3', {}, '마이크로 입력하기'),
+        h('p', {}, '기본 마이크로 한국어를 받아씁니다. 스피커에서 나오는 다른 목소리도 들어갈 수 있으니 글을 확인한 뒤 직접 보내세요.'),
+        h('p', {}, '처음에는 창 왼쪽 위에 마이크를 허용할지 묻는 작은 창이 뜹니다. 거기서 "허용"을 눌러야 시작됩니다.'),
+        h('p', {}, `완료를 누르거나 ${QUIET_MS / 1000}초 동안 말이 없으면 꺼집니다. 한 번에 최대 ${MAX_LISTEN_MS / 60000}분까지 들을 수 있습니다.`),
+        h('p', {}, local
+          ? '말한 소리는 이 PC에 설치된 음성 인식 프로그램이 받아 적습니다. 인터넷으로 보내지 않고, 저장하지도 않습니다.'
+          : 'Edge에서는 음성이 Microsoft의 온라인 음성 인식 서비스로 전송됩니다. 다른 브라우저도 온라인 서비스를 쓸 수 있습니다. 모여톡은 음성 파일을 저장하지 않습니다.')),
+      h('div', { class: 'modal-foot' },
+        h('button', { class: 'btn btn-line', type: 'button', onclick: close }, '취소'),
+        h('button', { class: 'btn btn-primary', type: 'button', onclick: () => { close(); voiceIntroduced = true; begin(); } }, icon('mic', 18), '음성 입력 시작'))));
+  }
+  return { controller, button, status };
+}
+
 const warmed = new Map(); // room id -> when its AIs were last told to start up
 /** Typing means a message is coming: the room's AIs start up meanwhile, so the answer does not wait for that. */
 function warmUp() {
@@ -826,12 +1012,18 @@ function warmUp() {
   warmed.set(id, Date.now());
   api('POST', `/api/rooms/${id}/warm`).catch(() => {}); // only a head start; the message works without it
 }
-function onInput(e) {
-  const el = e.target;
+function resizeInput(el) {
   el.style.height = 'auto';
   el.style.height = `${Math.min(el.scrollHeight, 180)}px`;
+}
+function onInput(e) {
+  const el = e.target;
+  resizeInput(el);
+  if (dictation?.active) return;
+  $('#voice-status').hidden = true;
   $('#send').disabled = !el.value.trim();
-  if (el.value.trim()) warmUp();
+  // Restoring a draft (including dictated text) is not a new typing gesture.
+  if (e.type === 'input' && el.value.trim()) warmUp();
   const m = /(^|\s)@([^\s@]*)$/.exec(el.value.slice(0, el.selectionStart));
   const r = room();
   if (!m || !r) return closeMention();
@@ -858,6 +1050,12 @@ function pickMention(i) {
   el.focus();
 }
 function onKey(e) {
+  // Holding Enter to finish dictation must not also send the resulting draft.
+  if (e.key === 'Enter' && e.repeat && !e.shiftKey) { e.preventDefault(); return; }
+  if (dictation?.active) {
+    if (e.key === 'Enter') { e.preventDefault(); dictation.stop(); }
+    return;
+  }
   if (mention) {
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); mention.index = (mention.index + (e.key === 'ArrowDown' ? 1 : -1) + mention.items.length) % mention.items.length; return drawMention(); }
     if (e.key === 'Enter' || e.key === 'Tab') { e.preventDefault(); return pickMention(mention.index); }
@@ -866,6 +1064,7 @@ function onKey(e) {
   if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); sendMessage(); }
 }
 const sendMessage = guard(async () => {
+  if (dictation?.active) return;
   const el = $('#input');
   const text = el.value.trim();
   const roomId = state.current;
@@ -883,7 +1082,7 @@ const sendMessage = guard(async () => {
     const box = state.current === roomId ? $('#input') : null;
     const rest = box ? box.value : drafts.get(roomId);
     const back = [text, rest].filter(Boolean).join('\n');
-    if (box) { box.value = back; onInput({ target: box }); } else drafts.set(roomId, back);
+    if (box) { releaseMicrophone(); box.value = back; onInput({ target: box }); } else drafts.set(roomId, back);
     throw e;
   }
 });
@@ -935,6 +1134,7 @@ function renderDrawer() {
 
 // ---------- modals ----------
 function modal(build) {
+  releaseMicrophone();
   const close = () => { overlay.remove(); document.removeEventListener('keydown', onEsc); };
   const onEsc = (e) => { if (e.key === 'Escape') close(); };
   const overlay = h('div', { class: 'overlay', onmousedown: (e) => { if (e.target === overlay) close(); } });
@@ -954,11 +1154,20 @@ function confirmDelete(r) {
 }
 
 function openNewRoom() {
-  let cwd = null;
+  showNewRoom();
+}
+function showNewRoom(draft) {
+  let cwd = draft?.cwd ?? null;
   modal((close) => {
     const error = h('div', { class: 'form-error', role: 'alert' });
-    const name = h('input', { class: 'input', name: 'name', maxlength: 60, placeholder: '예: 가계부 앱 만들기' });
-    const folderText = h('div', { class: 'path', style: 'font-family:inherit;font-size:14px' }, '방 전용 새 폴더를 자동으로 만듭니다');
+    const name = h('input', { class: 'input', name: 'name', value: draft?.name, maxlength: 60, placeholder: '예: 가계부 앱 만들기' });
+    const folderText = h('div', { class: 'path', style: cwd ? null : 'font-family:inherit;font-size:14px' }, cwd ?? '방 전용 새 폴더를 자동으로 만듭니다');
+    const chosen = a => draft ? draft.members.includes(a.id) : a.kind !== 'cli' && a.kind !== 'fake';
+    function seeGuide() {
+      const data = new FormData(form);
+      close();
+      openSetup({ newRoom: { cwd, name: name.value, members: data.getAll('member'), mode: data.get('newmode') } });
+    }
     const form = h('form', { class: 'modal', role: 'dialog', 'aria-modal': 'true', onsubmit: async (e) => {
       e.preventDefault();
       const memberIds = [...form.querySelectorAll('[name="member"]:checked')].map((i) => i.value);
@@ -979,16 +1188,16 @@ function openNewRoom() {
     h('div', { class: 'modal-body' },
       h('div', { class: 'field' }, h('span', {}, '초대할 AI'),
         h('div', { class: 'pick-grid' }, state.agents.map((a) => h('label', { class: `pick ${isReady(a) ? '' : 'off'}` },
-          h('input', { type: 'checkbox', name: 'member', value: a.id, disabled: !isReady(a), checked: isReady(a) && a.kind !== 'cli' && a.kind !== 'fake' }),
+          h('input', { type: 'checkbox', name: 'member', value: a.id, disabled: !isReady(a), checked: isReady(a) && chosen(a) }),
           avatar(a.id, { off: !isReady(a) }),
           h('span', { style: 'min-width:0' }, h('div', { class: 'person-name' }, a.name), h('div', { class: 'person-note' }, agentNote(a))),
-          isReady(a) ? h('span', { class: 'check' }) : h('button', { class: 'btn btn-line btn-small', style: 'margin-left:auto', type: 'button', onclick: () => { close(); openSetup(); } }, a.installed ? '로그인 안내' : '설치 안내'))))),
+          isReady(a) ? h('span', { class: 'check' }) : h('button', { class: 'btn btn-line btn-small', style: 'margin-left:auto', type: 'button', onclick: seeGuide }, a.installed ? '로그인 안내' : '설치 안내'))))),
       h('label', { class: 'field' }, h('span', {}, '대화방 이름'), name),
       h('div', { class: 'field' }, h('span', {}, '작업 폴더'), folderText,
         h('div', { class: 'row' }, h('button', { class: 'btn btn-line btn-small', type: 'button', onclick: guard(async () => { const { path } = await api('POST', '/api/pick-folder'); if (path) { cwd = path; folderText.textContent = path; folderText.style.cssText = ''; } }) }, '기존 폴더 고르기'))),
       h('div', { class: 'field' }, h('span', {}, 'AI가 할 수 있는 일'),
         Object.entries(MODES).map(([mode, [title, text]]) => h('label', { class: 'choice' },
-          h('input', { type: 'radio', name: 'newmode', value: mode, checked: mode === 'ask' }),
+          h('input', { type: 'radio', name: 'newmode', value: mode, checked: mode === (draft?.mode ?? 'ask') }),
           h('span', {}, h('strong', {}, title), h('small', {}, text))))),
       error),
     h('div', { class: 'modal-foot' },
@@ -1002,7 +1211,7 @@ function openNewRoom() {
 function upsertRoom(r) {
   const i = state.rooms.findIndex((x) => x.id === r.id);
   if (i >= 0) state.rooms[i] = r; else state.rooms.unshift(r);
-  state.rooms.sort((a, b) => (b.last?.at ?? b.createdAt) - (a.last?.at ?? a.createdAt));
+  if (!state.manualRoomOrder) state.rooms.sort((a, b) => (b.last?.at ?? b.createdAt) - (a.last?.at ?? a.createdAt));
 }
 async function loadState() {
   const data = await api('GET', '/api/state');
@@ -1010,8 +1219,10 @@ async function loadState() {
   state.avatars = data.avatars ?? {};
   state.agents = data.agents;
   state.rooms = data.rooms;
+  state.manualRoomOrder = data.manualRoomOrder;
+  state.speech = data.speech ?? { available: false };
   api('GET', '/api/usage').then(({ usage }) => { state.usage = usage ?? {}; renderRooms(); if (!state.current && state.setup) renderMain(); }, () => {});
-  if (state.current && !room()) state.current = null;
+  if (state.current && !room()) { state.current = null; renderMain(); }
   renderRooms();
 }
 
@@ -1027,6 +1238,7 @@ function connect() {
   es.onerror = () => { if (++failures === 4) toast('모여톡과 연결이 끊겼습니다. 프로그램을 다시 실행해 주세요.', 'error'); };
   const on = (type, fn) => es.addEventListener(type, (e) => fn(JSON.parse(e.data)));
   on('theme', ({ theme }) => syncTheme(theme));
+  on('room.order', applyRoomOrder);
   on('avatars', ({ avatars }) => showAvatars(avatars));
   // Looking for the AIs again may have changed what they can offer (one was just signed in), so their model lists are asked for afresh.
   on('agents', ({ agents }) => { state.agents = agents; state.models = {}; renderRooms(); if (!state.current) renderMain(); else renderDrawer(); });
@@ -1047,7 +1259,6 @@ function connect() {
   on('room.delete', ({ roomId }) => {
     state.rooms = state.rooms.filter((x) => x.id !== roomId);
     if (state.current === roomId) { state.current = null; state.drawer = false; renderMain(); }
-    else if (!state.current && state.help && state.helpFrom === roomId) { state.helpFrom = null; renderMain(); } // its "back to this room" button has nowhere to go now
     renderRooms();
   });
   on('message.new', ({ message }) => onMessageNew(message));
@@ -1060,7 +1271,14 @@ function connect() {
 $('#new-room').addEventListener('click', openNewRoom);
 $('#setup-open').addEventListener('click', openSetup);
 $('#help-open').addEventListener('click', openHelp);
-document.addEventListener('visibilitychange', () => { if (!document.hidden) markRead(); });
+document.addEventListener('visibilitychange', () => { if (document.hidden) releaseMicrophone(); else markRead(); });
+// Losing focus while the browser asks for the microphone is not the user leaving: the prompt itself takes the focus.
+window.addEventListener('blur', () => releaseMicrophone({ pending: false }));
+window.addEventListener('pagehide', releaseMicrophone);
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape' && dictation?.active) { dictation.cancel(); $('#input')?.focus(); }
+  if (e.key === 'Escape' && !e.repeat && !e.isComposing && (state.setup || state.help) && !$('#modal-root .overlay')) closeGuide();
+});
 // A settings list that was left open held back a redraw; catch up when it closes.
 $('#drawer').addEventListener('focusout', () => setTimeout(() => { if ($('#drawer').dataset.stale) renderDrawer(); }, 0));
 // Coming back from the browser or a sign-in window is the cue to look again; nobody should have to restart for it.
