@@ -1,5 +1,6 @@
 // 모여톡 chat window. The server holds the truth; this file draws it and sends what the user does.
 import { renderMarkdown } from './markdown.js';
+import { HELP } from './help.js';
 
 // ---------- small helpers ----------
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -28,6 +29,9 @@ const ICONS = {
   back: '<path d="m14 6-6 6 6 6"/>',
   down: '<path d="m6 9 6 6 6-6"/>',
   camera: '<path d="M4 8h3l1.5-2h7L17 8h3v11H4z"/><circle cx="12" cy="13" r="3.2"/>',
+  yes: '<path d="m5 12.5 4.5 4.5L19 7.5"/>',
+  some: '<path d="M12 7v6.5M12 17v.2"/>',
+  no: '<path d="m7 7 10 10M17 7 7 17"/>',
 };
 const icon = (name, size = 20) => h('span', { style: 'display:grid', html: `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[name]}</svg>` });
 
@@ -141,6 +145,8 @@ const state = {
   hasMore: false,
   drawer: false,
   setup: null, // the "get your AIs ready" screen: null = show it only while no AI is ready, true = shown, false = put away
+  help: false, // the "how to use" screen
+  helpFrom: null, // the room that was open when it was asked for, to go back to
   moreAi: false, // whether the optional AIs are unfolded on that screen
   usage: {}, // agent id -> how much of its plan is used, as the server last read it
   avatars: {}, // agent id -> the picture the user chose for it (a data: address); none means its drawn face
@@ -340,9 +346,15 @@ function renderRooms() {
 function renderMain() {
   const r = room();
   const main = $('#main');
-  if (r) state.setup = false;
+  if (r) { state.setup = false; state.help = false; }
   else if (state.setup === null && state.agents.length && !state.agents.some(isReady)) state.setup = true; // first run: lead with the guide
-  $('#app').dataset.view = r || state.setup ? 'chat' : 'list';
+  $('#app').dataset.view = r || state.setup || state.help ? 'chat' : 'list';
+  $('#help-open').setAttribute('aria-current', String(!r && state.help));
+  if (!r && state.help) {
+    renderHelp(main);
+    renderDrawer();
+    return;
+  }
   if (!r && state.setup) {
     renderSetup(main);
     renderDrawer();
@@ -356,8 +368,10 @@ function renderMain() {
       h('p', {}, ready.length
         ? `${josa(ready.map((a) => a.name).join(', '), '을', '를')} 초대할 수 있습니다. 방을 만들어 일을 맡기고, 승인도 그 방에서 처리하세요.`
         : '모여톡은 이 PC에 설치된 AI 프로그램과 대화합니다. 무엇을 설치하고 어떻게 로그인하는지 차례대로 알려 드립니다.'),
-      ready.length ? h('button', { class: 'btn btn-primary', type: 'button', onclick: openNewRoom }, '새 대화방 만들기')
-        : h('button', { class: 'btn btn-primary', type: 'button', onclick: openSetup }, 'AI 준비하기'))));
+      h('div', { class: 'row', style: 'justify-content:center' },
+        ready.length ? h('button', { class: 'btn btn-primary', type: 'button', onclick: openNewRoom }, '새 대화방 만들기')
+          : h('button', { class: 'btn btn-primary', type: 'button', onclick: openSetup }, 'AI 준비하기'),
+        h('button', { class: 'btn btn-line', type: 'button', onclick: openHelp }, '무엇을 맡길 수 있나요?')))));
     renderDrawer();
     return;
   }
@@ -384,9 +398,16 @@ function renderMain() {
 // ---------- getting the AIs ready ----------
 const STEPS = [['install', '설치'], ['login', '로그인'], ['ready', '준비 완료']];
 const STEP_PILL = { install: '설치가 필요합니다', login: '로그인이 필요합니다', ready: '준비 완료' };
-function openSetup() {
+/** Stepping out of a room to another screen keeps what was being typed there. */
+function leaveRoom() {
+  const typed = $('#input');
+  if (typed && state.current) drafts.set(state.current, typed.value);
   state.current = null;
   state.drawer = false;
+}
+function openSetup() {
+  leaveRoom();
+  state.help = false;
   state.setup = true;
   renderRooms();
   renderMain();
@@ -487,12 +508,60 @@ function renderSetup(main) {
   view.scrollTop = top;
 }
 
+// ---------- how to use: what a room can do, and what each part of the screen is for ----------
+function openHelp() {
+  if (!state.current && state.help) return;
+  state.helpFrom = state.current;
+  leaveRoom();
+  state.help = true;
+  renderRooms();
+  renderMain();
+}
+function closeHelp() {
+  state.help = false;
+  const back = state.rooms.some((r) => r.id === state.helpFrom) ? state.helpFrom : null;
+  state.helpFrom = null;
+  if (back) return openRoom(back);
+  renderRooms();
+  renderMain();
+}
+const MARKS = { yes: '됩니다', some: '조건이 있습니다', no: '안 됩니다' };
+/** One piece of the guide. The words live in help.js; this only decides how each kind of piece looks. */
+function helpBlock(b) {
+  if (b.p) return h('p', { class: 'help-p' }, b.p);
+  if (b.note) return h('p', { class: 'help-note' }, b.note);
+  if (b.say) return h('figure', { class: 'help-say' }, h('figcaption', {}, b.label ?? '이렇게 말해 보세요'), b.say.map((line) => h('blockquote', {}, line)));
+  if (b.steps) return h('ol', { class: 'help-steps' }, b.steps.map((line) => h('li', {}, line)));
+  if (b.terms) return h('dl', { class: 'help-terms' }, b.terms.flatMap(([name, text]) => [h('dt', {}, name), h('dd', {}, text)]));
+  if (b.list) return h('ul', { class: 'help-list' }, b.list.map((line) => h('li', {}, line)));
+  if (b.group) {
+    return h('section', { class: 'help-group', dataset: { mark: b.mark } },
+      h('h4', {}, h('span', { class: 'help-mark', title: MARKS[b.mark] }, icon(b.mark, 14)), b.group, h('span', { class: 'help-when' }, b.when)),
+      h('ul', {}, b.items.map(([what, more]) => h('li', {}, h('strong', {}, what), more ? h('span', {}, more) : null))));
+  }
+  return null;
+}
+function renderHelp(main) {
+  const top = main.querySelector('.help')?.scrollTop ?? 0; // a redraw (an AI's state changed) must not lose the reader's place
+  const from = state.rooms.find((r) => r.id === state.helpFrom);
+  const view = h('div', { class: 'setup help' }, h('div', { class: 'setup-inner help-inner' },
+    h('header', { class: 'setup-head' },
+      h('button', { class: 'icon-btn back', type: 'button', 'aria-label': '대화방 목록', onclick: () => { state.help = false; state.helpFrom = null; renderRooms(); renderMain(); } }, icon('back')),
+      h('div', { style: 'flex:1;min-width:0' }, h('h2', {}, HELP.title), h('p', {}, HELP.lead)),
+      h('button', { class: 'btn btn-line btn-small help-close', type: 'button', title: from ? `"${from.name}" 방으로 돌아가기` : null, onclick: closeHelp }, from ? `"${from.name.length > 14 ? `${from.name.slice(0, 13)}…` : from.name}" 방으로 돌아가기` : '닫기')),
+    h('nav', { class: 'help-nav', 'aria-label': '안내 목차' }, HELP.sections.map((s) =>
+      h('button', { type: 'button', onclick: () => $(`#help-${s.id}`)?.scrollIntoView({ block: 'start' }) }, s.title))),
+    HELP.sections.map((s) => h('section', { class: 'help-section', id: `help-${s.id}` }, h('h3', {}, s.title), s.blocks.map(helpBlock)))));
+  fill(main, view);
+  view.scrollTop = top;
+}
+
 function renderHead() {
   const r = room();
   const head = $('#chat-head');
   if (!r || !head) return;
   fill(head, 
-    h('button', { class: 'icon-btn back', type: 'button', 'aria-label': '대화방 목록', onclick: () => { state.current = null; renderRooms(); renderMain(); } }, icon('back')),
+    h('button', { class: 'icon-btn back', type: 'button', 'aria-label': '대화방 목록', onclick: () => { leaveRoom(); renderRooms(); renderMain(); } }, icon('back')),
     h('div', { class: 'seats' }, r.members.map((id) => avatar(id, { status: r.status[id] }))),
     h('div', { class: 'chat-title' },
       h('h2', {}, r.name),
@@ -809,8 +878,12 @@ const sendMessage = guard(async () => {
   try {
     await api('POST', `/api/rooms/${roomId}/messages`, { text });
   } catch (e) {
-    el.value = text; // nothing is lost when sending fails
-    $('#send').disabled = false;
+    // Nothing is lost when sending fails: the text goes back in front of whatever was typed since,
+    // or into the room's saved draft when the person has stepped out of the room meanwhile.
+    const box = state.current === roomId ? $('#input') : null;
+    const rest = box ? box.value : drafts.get(roomId);
+    const back = [text, rest].filter(Boolean).join('\n');
+    if (box) { box.value = back; onInput({ target: box }); } else drafts.set(roomId, back);
     throw e;
   }
 });
@@ -974,6 +1047,7 @@ function connect() {
   on('room.delete', ({ roomId }) => {
     state.rooms = state.rooms.filter((x) => x.id !== roomId);
     if (state.current === roomId) { state.current = null; state.drawer = false; renderMain(); }
+    else if (!state.current && state.help && state.helpFrom === roomId) { state.helpFrom = null; renderMain(); } // its "back to this room" button has nowhere to go now
     renderRooms();
   });
   on('message.new', ({ message }) => onMessageNew(message));
@@ -985,6 +1059,7 @@ function connect() {
 // ---------- start ----------
 $('#new-room').addEventListener('click', openNewRoom);
 $('#setup-open').addEventListener('click', openSetup);
+$('#help-open').addEventListener('click', openHelp);
 document.addEventListener('visibilitychange', () => { if (!document.hidden) markRead(); });
 // A settings list that was left open held back a redraw; catch up when it closes.
 $('#drawer').addEventListener('focusout', () => setTimeout(() => { if ($('#drawer').dataset.stale) renderDrawer(); }, 0));
