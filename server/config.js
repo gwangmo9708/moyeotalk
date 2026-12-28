@@ -22,6 +22,7 @@ export function loadConfig(argv = process.argv.slice(2), env = process.env) {
     db: path.join(dataDir, 'db', 'moyeotalk.db'),
     logs: path.join(dataDir, 'logs'),
     rooms: path.join(dataDir, 'rooms'),
+    avatars: path.join(dataDir, 'avatars'), // profile pictures the user chose for AIs
     run: path.join(dataDir, 'run'),
   };
   for (const dir of [path.dirname(paths.db), paths.logs, paths.rooms, paths.run]) fs.mkdirSync(dir, { recursive: true });

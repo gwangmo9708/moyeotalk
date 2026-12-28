@@ -377,3 +377,122 @@ test('each AI in each room can be given its own model and reasoning effort, appl
     fs.rmSync(rooms, { recursive: true, force: true });
   }
 });
+
+test('AIs are got ready ahead of their turn: all of them when the user starts typing, the ones waiting when a message is sent', async () => {
+  const ready = { claude: 0, codex: 0, plain: 0 };
+  const able = (id, name) => {
+    const adapter = scripted(id, name, reply('네'));
+    const make = adapter.createSession;
+    adapter.createSession = (opts) => Object.assign(make(opts), { async prepare() { ready[id] += 1; } });
+    return adapter;
+  };
+  // An AI that cannot be prepared is simply left alone.
+  const t = setup([able('claude', 'Claude'), able('codex', 'Codex'), scripted('plain', 'Plain', reply('네'))]);
+  try {
+    const room = t.hub.createRoom({ name: '준비', memberIds: ['claude', 'codex', 'plain'] });
+    t.hub.warm(room.id);
+    await until(() => ready.claude === 1 && ready.codex === 1);
+    t.hub.warm('no-such-room'); // typing in a room that is gone is not an error
+
+    ready.claude = ready.codex = 0;
+    t.hub.postMessage(room.id, '안녕');
+    await t.idle();
+    assert.equal(ready.claude, 0, 'the AI whose turn it is needs no head start');
+    assert.equal(ready.codex, 1, 'the AI waiting its turn is got ready while the first one answers');
+    assert.deepEqual(t.texts(room.id), ['user: 안녕', 'claude: 네', 'codex: 네', 'plain: 네']);
+  } finally { t.cleanup(); }
+});
+
+test('a failed head start changes nothing: the turn runs as usual', async () => {
+  const adapter = scripted('claude', 'Claude', reply('네'));
+  const make = adapter.createSession;
+  adapter.createSession = (opts) => Object.assign(make(opts), { prepare() { throw new Error('준비 실패'); } });
+  const t = setup([adapter]);
+  try {
+    const room = t.hub.createRoom({ name: '준비 실패', memberIds: ['claude'] });
+    t.hub.warm(room.id);
+    t.hub.postMessage(room.id, '안녕');
+    await t.idle();
+    assert.deepEqual(t.texts(room.id), ['user: 안녕', 'claude: 네']);
+  } finally { t.cleanup(); }
+});
+
+/** Like `scripted`, but its sessions can be prepared, and stopping one takes until `release()` is called. */
+function careful(id, name, script) {
+  const adapter = scripted(id, name, script);
+  const make = adapter.createSession;
+  adapter.gates = [];
+  adapter.createSession = (opts) => {
+    const session = make(opts);
+    const stop = session.stop;
+    session.prepared = 0;
+    session.prepare = async () => { session.prepared += 1; };
+    session.stop = async () => { await stop(); if (adapter.slowStop) await new Promise((resolve) => adapter.gates.push(resolve)); };
+    return session;
+  };
+  adapter.release = () => adapter.gates.splice(0).forEach((open) => open());
+  return adapter;
+}
+
+test('stop pressed while a changed model is still taking over: the waiting message is not sent', async () => {
+  const claude = careful('claude', 'Claude', reply('네'));
+  const t = setup([claude]);
+  try {
+    const room = t.hub.createRoom({ name: '교체 중 멈춤', memberIds: ['claude'] });
+    t.hub.postMessage(room.id, '하나');
+    await t.idle();
+    claude.slowStop = true;
+    t.hub.setMemberModel(room.id, 'claude', { model: 'm2', effort: null });
+    t.hub.postMessage(room.id, '둘');
+    await until(() => claude.gates.length === 1); // the old session is still letting go
+    await t.hub.stop(room.id);
+    claude.release();
+    await t.idle();
+    assert.equal(claude.prompts.length, 1, 'only the first message ever reached the AI');
+  } finally { t.cleanup(); }
+});
+
+test('changing the model of the AI that is answering does not cut its answer off', async () => {
+  let finish;
+  const claude = careful('claude', 'Claude', async (prompt, emit) => { await new Promise((resolve) => { finish = resolve; }); emit({ type: 'message', text: '긴 답' }); });
+  const t = setup([claude]);
+  try {
+    const room = t.hub.createRoom({ name: '답하는 중 변경', memberIds: ['claude'] });
+    t.hub.postMessage(room.id, '하나');
+    await until(() => finish);
+    t.hub.setMemberModel(room.id, 'claude', { model: 'm2', effort: null });
+    t.hub.postMessage(room.id, '둘');
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(claude.sessions.length, 1, 'no new session is made while the old one is talking');
+    assert.equal(claude.sessions[0].stopped, false);
+    const first = finish; finish = null;
+    first();
+    await until(() => finish); // the second turn, in the new session
+    finish();
+    await t.idle();
+    assert.deepEqual(t.texts(room.id), ['user: 하나', 'user: 둘', 'claude: 긴 답', 'claude: 긴 답']);
+    assert.equal(claude.sessions[1].opts.model, 'm2');
+  } finally { t.cleanup(); }
+});
+
+test('settings changed twice in a row: the newest session waits until the oldest has let go', async () => {
+  const claude = careful('claude', 'Claude', reply('네'));
+  const t = setup([claude]);
+  try {
+    const room = t.hub.createRoom({ name: '연달아 변경', memberIds: ['claude'] });
+    t.hub.postMessage(room.id, '하나');
+    await t.idle();
+    claude.slowStop = true;
+    t.hub.setMemberModel(room.id, 'claude', { model: 'm2', effort: null });
+    t.hub.warm(room.id); // the m2 session waits for the first one to stop
+    await until(() => claude.gates.length === 1);
+    claude.slowStop = false;
+    t.hub.setMemberModel(room.id, 'claude', { model: 'm3', effort: null });
+    t.hub.warm(room.id); // the m3 session must wait for the first one too
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(claude.sessions.at(-1).opts.model, 'm3');
+    assert.equal(claude.sessions.at(-1).prepared, 0, 'not started while the first session is still going');
+    claude.release();
+    await until(() => claude.sessions.at(-1).prepared === 1);
+  } finally { t.cleanup(); }
+});

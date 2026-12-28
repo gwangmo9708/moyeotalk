@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 export const PERMISSION_MODES = ['readonly', 'ask', 'auto'];
+const THEMES = ['system', 'light', 'dark'];
 const MODE_TEXT = {
   readonly: '읽기 전용입니다. 파일을 고치거나 명령을 실행할 수 없으니, 필요한 변경은 말로 제안하세요.',
   ask: '파일 수정과 명령 실행은 사용자가 승인 카드에서 허용해야 진행됩니다.',
@@ -150,7 +151,8 @@ export function createHub({ db, config, adapters, log = () => {}, onTurnEnd = ()
     if (cached && cached.mode === room.permissionMode && cached.cwd === room.cwd && cached.model === member.model && cached.effort === member.effort) return cached;
     const entry = { mode: room.permissionMode, cwd: room.cwd, model: member.model, effort: member.effort, onEvent: () => {} };
     // The old session must let go of the conversation before the new one resumes it; a session that will not stop is not waited on forever.
-    if (cached) entry.handover = Promise.race([cached.session.stop().catch(() => {}), new Promise((resolve) => setTimeout(resolve, 5000).unref?.())]);
+    // Settings changed twice in a row: the newest session also waits for whatever the one before it was still waiting for.
+    if (cached) entry.handover = Promise.all([cached.handover, Promise.race([cached.session.stop().catch(() => {}), new Promise((resolve) => setTimeout(resolve, 5000).unref?.())])]);
     entry.session = byId.get(member.agentId).createSession({
       roomId: room.id,
       cwd: room.cwd,
@@ -163,6 +165,26 @@ export function createHub({ db, config, adapters, log = () => {}, onTurnEnd = ()
     });
     r.sessions.set(member.agentId, entry);
     return entry;
+  }
+
+  /**
+   * Gets AIs ready to answer before it is their turn: the program started, the conversation open, nothing said.
+   * Starting up is the slowest part of a first answer, and it can happen while the user types or another AI talks.
+   */
+  function getReady(room, agentIds) {
+    if (!fs.existsSync(room.cwd)) return;
+    const speaking = runtimes.get(room.id)?.current?.agentId;
+    for (const member of db.activeMembers(room.id)) {
+      // Whoever is answering right now is left alone: if its settings were just changed, getting the new session
+      // ready would end the one that is talking.
+      if (member.agentId === speaking) continue;
+      if (!agentIds.includes(member.agentId) || !byId.has(member.agentId)) continue;
+      if (!agents.find((a) => a.id === member.agentId)?.installed) continue;
+      const entry = sessionFor(room, member);
+      if (typeof entry.session.prepare !== 'function') continue;
+      // A head start that fails is not a failure: the turn itself starts whatever is missing and reports what goes wrong.
+      Promise.resolve(entry.handover).then(() => entry.session.prepare()).catch(() => {});
+    }
   }
 
   async function runTurn(roomId, agentId) {
@@ -267,7 +289,8 @@ export function createHub({ db, config, adapters, log = () => {}, onTurnEnd = ()
 
     try {
       if (entry.handover) { await entry.handover; entry.handover = null; }
-      await entry.session.send(prompt.text);
+      // Stopped while the earlier session was still letting go: the message is not sent after all.
+      if (!turn.cancelled) await entry.session.send(prompt.text);
     } catch (e) {
       turn.done = { type: 'done', status: 'failed', error: String(e?.message ?? e) };
     }
@@ -377,6 +400,15 @@ export function createHub({ db, config, adapters, log = () => {}, onTurnEnd = ()
 
   return {
     subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
+    theme() {
+      const theme = db.getSetting('theme', 'system');
+      return THEMES.includes(theme) ? theme : 'system';
+    },
+    setTheme(theme) {
+      if (!THEMES.includes(theme)) throw new UserError('화면 테마를 다시 선택해 주세요.');
+      db.setSetting('theme', theme);
+      emit('theme', { theme });
+    },
     agents: () => agents,
     setAgents(list) { agents = list; emit('agents', { agents }); },
     rooms: () => db.listRooms().map(roomView),
@@ -505,7 +537,18 @@ export function createHub({ db, config, adapters, log = () => {}, onTurnEnd = ()
       pushStatus(roomId);
       pushRoom(roomId);
       pump(roomId);
+      // Whoever answers second or third can start up while the first one is talking.
+      const room = db.getRoom(roomId);
+      if (room) getReady(room, r.queue.map((q) => q.agentId));
       return message;
+    },
+
+    /** The user has started typing in this room: its AIs can start up now, so the message finds them ready. */
+    warm(roomId) {
+      const room = db.getRoom(roomId);
+      const r = room && rt(roomId);
+      if (!room || deleting.has(roomId) || r.current || r.queue.length) return;
+      getReady(room, db.activeMembers(roomId).map((m) => m.agentId));
     },
 
     async stop(roomId) {

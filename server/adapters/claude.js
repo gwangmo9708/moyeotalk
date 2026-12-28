@@ -1,4 +1,5 @@
-// Claude member: drives Claude Code through the Agent SDK. One SDK query per turn, resumed by session id.
+// Claude member: drives Claude Code through the Agent SDK. One Claude Code per room session, kept running between turns;
+// a new one resumes the conversation by session id.
 // Contract: docs/adapter-contract.md
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -88,87 +89,221 @@ export async function detectClaude(env = process.env, { home = os.homedir(), exe
 }
 
 class ClaudeSession {
-  #opts; #resumeId; #abort = null; #stopped = false; #interrupted = false;
+  #opts; #resumeId; #stopped = false; #interrupted = false;
   #approvals = new Map(); // id -> { resolve, input, suggestions }
   #questions = new Map(); // id -> { resolve, input }
-  #query;
-  #stream = null; // the running SDK query, kept so it can be interrupted
+  #query; #idleMs;
+  #live = null;    // the running Claude Code: { stream, abort, push, end, over }
+  #opening = null; // a promise while Claude Code is being started
+  #closing = null; // a promise while an earlier Claude Code is still shutting down
+  #turn = null;    // the turn in progress: { uuid, live, result, finish }; live is the Claude Code its message went to
+  #stamps = false; // this Claude Code names the message each result answers
+  #told;           // the session id the room has been told; it only listens while a turn is on
+  #idle = null;
   #started = new Set(); // tool calls shown as activity, so their results can be matched
 
-  constructor(opts, queryFn) {
+  constructor(opts, queryFn, { idleMs = 600_000 } = {}) {
     this.#opts = opts;
     this.#resumeId = opts.resumeId;
+    this.#told = opts.resumeId;
     this.#query = queryFn;
+    this.#idleMs = idleMs;
   }
 
   #emit(ev) {
     try { this.#opts.onEvent(ev); } catch { /* the room must not break the turn */ }
   }
 
-  async send(text) {
-    if (this.#stopped) return this.#emit({ type: 'done', status: 'failed', error: '종료된 세션입니다.' });
-    this.#interrupted = false;
-    this.#abort = new AbortController();
-    let done = null;
-    let endTurn;
-    const turnOver = new Promise((resolve) => { endTurn = resolve; });
+  /**
+   * Starts Claude Code and leaves it running. Starting it takes about half a second and shutting it down about as
+   * long again, so a room keeps the one it has: each message goes into the same program, and the next AI in line
+   * does not wait for this one to exit.
+   */
+  #open(query) {
+    const { permissionMode, cwd, instructions } = this.#opts;
+    const inbox = [];
+    let wake = null;
+    let ended = false;
+    // The prompt is a stream that stays open: the SDK reads the next message from it whenever one is sent.
+    // An open stream is also what lets the SDK stop a turn at once; an abort signal alone lets Claude keep writing for several seconds.
+    const prompt = (async function* () {
+      for (;;) {
+        while (inbox.length) yield inbox.shift();
+        if (ended) return;
+        await new Promise((resolve) => { wake = resolve; });
+      }
+    })();
+    const abort = new AbortController();
+    const stream = query({
+      prompt,
+      options: {
+        cwd,
+        resume: this.#resumeId,
+        // Unset means "whatever Claude Code itself is set to", which is how every room starts.
+        model: this.#opts.model || undefined,
+        effort: this.#opts.effort || undefined,
+        abortController: abort,
+        includePartialMessages: true,
+        // 'auto' lets Claude edit files inside the room's folder; commands still come to the user.
+        permissionMode: permissionMode === 'auto' ? 'acceptEdits' : 'default',
+        // Project rules (CLAUDE.md) apply; the user's personal plugins and hooks stay out of the chat room.
+        settingSources: ['project'],
+        // In a read-only room the tools that change things are taken away outright, so that a project's own
+        // allow rules (which the SDK checks before asking us) cannot let them through.
+        disallowedTools: permissionMode === 'readonly' ? [...FILE_TOOLS, ...COMMAND_TOOLS] : [],
+        systemPrompt: { type: 'preset', preset: 'claude_code', append: instructions || undefined },
+        canUseTool: (name, input, o) => this.#canUseTool(name, input, o),
+      },
+    });
+    const live = {
+      stream,
+      abort,
+      push: (message) => { inbox.push(message); wake?.(); },
+      end: () => { ended = true; wake?.(); },
+    };
+    live.over = this.#pump(live);
+    return live;
+  }
+
+  /** Reads everything one Claude Code says, for as long as it runs. */
+  async #pump(live) {
+    let error = null;
     try {
-      const { permissionMode, cwd, instructions } = this.#opts;
-      const query = this.#query ?? (await import('@anthropic-ai/claude-agent-sdk')).query;
-      // The prompt goes in as a stream that stays open until the turn's result arrives. Only then can the SDK
-      // stop a turn at once; an abort signal alone lets Claude keep writing for several seconds.
-      const prompt = (async function* () {
-        yield { type: 'user', message: { role: 'user', content: text }, parent_tool_use_id: null };
-        await turnOver;
-      })();
-      const stream = query({
-        prompt,
-        options: {
-          cwd,
-          resume: this.#resumeId,
-          // Unset means "whatever Claude Code itself is set to", which is how every room starts.
-          model: this.#opts.model || undefined,
-          effort: this.#opts.effort || undefined,
-          abortController: this.#abort,
-          includePartialMessages: true,
-          // 'auto' lets Claude edit files inside the room's folder; commands still come to the user.
-          permissionMode: permissionMode === 'auto' ? 'acceptEdits' : 'default',
-          // Project rules (CLAUDE.md) apply; the user's personal plugins and hooks stay out of the chat room.
-          settingSources: ['project'],
-          // In a read-only room the tools that change things are taken away outright, so that a project's own
-          // allow rules (which the SDK checks before asking us) cannot let them through.
-          disallowedTools: permissionMode === 'readonly' ? [...FILE_TOOLS, ...COMMAND_TOOLS] : [],
-          systemPrompt: { type: 'preset', preset: 'claude_code', append: instructions || undefined },
-          canUseTool: (name, input, o) => this.#canUseTool(name, input, o),
-        },
-      });
-      this.#stream = stream;
-      for await (const m of stream) {
-        const result = this.#onMessage(m);
-        if (result) { done = result; endTurn(); }
+      for await (const m of live.stream) {
+        if (m.user_message_uuid) this.#stamps = true;
+        // Only what the Claude Code of the current turn says belongs in the room. One on its way out, or one
+        // working on something by itself between turns, has no turn to speak in.
+        const turn = this.#turn?.live === live && !this.#turn.result ? this.#turn : null;
+        const result = this.#onMessage(m, Boolean(turn));
+        if (result && turn && this.#isMine(m)) turn.finish(result);
       }
     } catch (e) {
-      // After the result has arrived, the SDK closing down with an error is not news.
-      if (!this.#interrupted && !done) {
-        this.#emit({ type: 'error', message: String(e?.message ?? e), fatal: false });
-        done = { type: 'done', status: 'failed', error: String(e?.message ?? e) };
-      }
-    } finally {
-      endTurn();
-      this.#stream = null;
-      this.#abort = null;
-      this.#settleAll();
+      error = e;
     }
-    if (this.#interrupted) done = { type: 'done', status: 'interrupted' };
-    this.#emit(done ?? { type: 'done', status: 'failed', error: 'Claude가 응답 없이 종료했습니다.' });
+    live.gone = true;
+    if (this.#live === live) this.#live = null;
+    const turn = this.#turn;
+    // Only the turn whose message went to this Claude Code ends with it: a turn waiting for the next one to start
+    // is not this one's to fail. And after the result has arrived, closing down (even with an error) is not news.
+    if (turn && turn.live === live && !turn.result) {
+      const reason = error ? String(error?.message ?? error) : 'Claude가 응답 없이 종료했습니다.';
+      if (error && !this.#interrupted) this.#emit({ type: 'error', message: reason, fatal: false });
+      turn.finish({ type: 'done', status: 'failed', error: reason });
+    }
+    this.#settleAll();
+  }
+
+  /**
+   * Whether a result ends the turn that is waiting. Claude Code can start a turn by itself (a background command
+   * finishing), and its result must not be taken for the answer to the message just sent.
+   */
+  #isMine(m) {
+    if (m.user_message_uuid) return m.user_message_uuid === this.#turn?.uuid;
+    return !this.#stamps; // a Claude Code that names nothing runs one turn per message
+  }
+
+  /** Tells the room which conversation to resume later. Learned while getting ready, it is told when the turn starts. */
+  #tellSession() {
+    if (!this.#resumeId || this.#resumeId === this.#told) return;
+    this.#told = this.#resumeId;
+    this.#emit({ type: 'session', resumeId: this.#resumeId });
+  }
+
+  /** The running Claude Code, started if there is none. An earlier one is first allowed to finish writing its record. */
+  async #connection() {
+    while (this.#closing) await this.#closing;
+    if (this.#live) return this.#live;
+    if (!this.#opening) {
+      const opening = (async () => {
+        const query = this.#query ?? (await import('@anthropic-ai/claude-agent-sdk')).query;
+        while (this.#closing) await this.#closing;
+        if (this.#stopped) throw new Error('종료된 세션입니다.');
+        return (this.#live ??= this.#open(query));
+      })();
+      this.#opening = opening;
+      // Cleared only once it has settled, and only if it is still the one in progress.
+      const clear = () => { if (this.#opening === opening) this.#opening = null; };
+      opening.then(clear, clear);
+    }
+    return this.#opening;
+  }
+
+  /** Lets the running Claude Code go. What comes next waits until it has gone. */
+  #close() {
+    const live = this.#live;
+    if (!live) return this.#closing ?? Promise.resolve();
+    this.#live = null;
+    live.end();
+    const kill = setTimeout(() => live.abort.abort(), 5000); // a program that will not leave is made to
+    kill.unref?.();
+    const gone = live.over.finally(() => { clearTimeout(kill); if (this.#closing === gone) this.#closing = null; });
+    this.#closing = gone;
+    return gone;
+  }
+
+  #rest() {
+    clearTimeout(this.#idle);
+    this.#idle = null;
+    if (!this.#live || this.#turn || !(this.#idleMs > 0)) return;
+    // A room nobody talks in should not keep a program running.
+    this.#idle = setTimeout(() => { if (!this.#turn) this.#close(); }, this.#idleMs);
+    this.#idle.unref?.();
+  }
+
+  /** Starts Claude Code ahead of the first message, so that message does not wait for it. Says nothing to Claude. */
+  async prepare() {
+    if (this.#stopped || this.#turn) return;
+    try {
+      await this.#connection();
+      this.#rest();
+    } catch { /* the next send starts it again and reports what went wrong */ }
+  }
+
+  async send(text) {
+    if (this.#stopped) return this.#emit({ type: 'done', status: 'failed', error: '종료된 세션입니다.' });
+    if (this.#turn) return this.#emit({ type: 'done', status: 'failed', error: '이미 답하는 중입니다.' });
+    this.#interrupted = false;
+    this.#started.clear();
+    clearTimeout(this.#idle);
+    let settle;
+    const over = new Promise((resolve) => { settle = resolve; });
+    const turn = { uuid: randomUUID(), live: null, result: null, finish: (result) => { if (!turn.result) { turn.result = result; settle(result); } } };
+    this.#turn = turn;
+    try {
+      const live = await this.#connection();
+      // A message put into a Claude Code that has exited would never be answered.
+      if (!turn.result && live.gone) throw new Error('Claude Code가 종료되었습니다. 다시 보내 주세요.');
+      // Stopped before the message went out: then it does not go out at all.
+      if (!turn.result) {
+        turn.live = live;
+        this.#tellSession();
+        live.push({ type: 'user', uuid: turn.uuid, message: { role: 'user', content: text }, parent_tool_use_id: null });
+      }
+    } catch (e) {
+      if (!turn.result) this.#emit({ type: 'error', message: String(e?.message ?? e), fatal: false });
+      turn.finish({ type: 'done', status: 'failed', error: String(e?.message ?? e) });
+    }
+    let done = await over;
+    this.#turn = null;
+    this.#settleAll();
+    if (this.#interrupted && turn.live) {
+      done = { type: 'done', status: 'interrupted' };
+      // A stopped turn leaves Claude Code in a state not worth reasoning about; the next message starts a fresh one.
+      await this.#close();
+    }
+    this.#rest();
+    this.#emit(done);
   }
 
   /** Turns one SDK message into room events. Returns the `done` event when the turn's result arrives. */
-  #onMessage(m) {
-    if (m.type === 'system' && m.subtype === 'init' && m.session_id && m.session_id !== this.#resumeId) {
+  #onMessage(m, inTurn) {
+    if (m.type === 'system' && m.subtype === 'init' && m.session_id) {
       this.#resumeId = m.session_id;
-      this.#emit({ type: 'session', resumeId: m.session_id });
-    } else if (m.type === 'stream_event' && m.parent_tool_use_id == null) {
+      if (inTurn) this.#tellSession();
+      return null;
+    }
+    if (!inTurn) return null;
+    if (m.type === 'stream_event' && m.parent_tool_use_id == null) {
       const e = m.event;
       if (e.type === 'content_block_delta' && e.delta.type === 'text_delta' && e.delta.text) this.#emit({ type: 'delta', text: e.delta.text });
     } else if (m.type === 'assistant' && m.parent_tool_use_id == null) {
@@ -193,6 +328,8 @@ class ClaudeSession {
   }
 
   async #canUseTool(name, input, o) {
+    // Between turns nobody is shown a card, so a request made then (by a background command, say) would wait forever.
+    if (!this.#turn?.live || this.#turn.result) return { behavior: 'deny', message: '지금은 사용자에게 물어볼 수 없습니다. 사용자의 다음 메시지를 기다린 뒤 다시 요청하세요.' };
     if (name === 'AskUserQuestion') return this.#ask(input, o);
 
     const d = describeTool(name, input);
@@ -264,16 +401,24 @@ class ClaudeSession {
   }
 
   async interrupt() {
-    if (!this.#abort) return;
+    const turn = this.#turn;
+    if (!turn || turn.result) return;
     this.#interrupted = true;
-    const abort = this.#abort;
-    setTimeout(() => abort.abort(), 5000).unref(); // in case the request to stop goes unanswered
-    await this.#stream?.interrupt().catch(() => abort.abort());
+    const live = turn.live;
+    // The message has not gone out yet (Claude Code is still starting, or about to be handed it): it never will.
+    if (!live) return turn.finish({ type: 'done', status: 'interrupted' });
+    const giveUp = setTimeout(() => live.abort.abort(), 5000); // in case the request to stop goes unanswered
+    giveUp.unref?.();
+    live.over.finally(() => clearTimeout(giveUp));
+    await live.stream.interrupt().catch(() => live.abort.abort());
   }
 
   async stop() {
     this.#stopped = true;
+    clearTimeout(this.#idle);
     await this.interrupt();
+    // Whoever takes over this conversation must find its record complete, so wait for Claude Code to be gone.
+    await this.#close();
   }
 }
 
@@ -343,14 +488,14 @@ export function toUsage(answer) {
   return windows.length ? { available: true, plan, windows } : { available: false, reason: '한도 정보를 받지 못했습니다.', plan, windows: [] };
 }
 
-export function createClaudeAdapter({ query } = {}) {
+export function createClaudeAdapter({ query, idleMs } = {}) {
   return {
     id: 'claude',
     name: 'Claude',
     kind: 'claude',
     capabilities: { approvals: true, questions: true, resume: true, streaming: true, models: true, usage: true },
     detect: () => detectClaude(),
-    createSession: (opts) => new ClaudeSession(opts, query),
+    createSession: (opts) => new ClaudeSession(opts, query, { idleMs }),
     listModels: async () => toModelList(await ask(query, (stream) => stream.supportedModels())),
     async readUsage() {
       try {

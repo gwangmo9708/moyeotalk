@@ -76,6 +76,7 @@ function createSession({onEvent:emit, permissionMode='ask', resumeId, model, eff
     await active?.job;
   }
   return {
+    async prepare() {},
     async send(text) {
       if (stopped || active) return emit({type:'done',status:'failed',error:'세션을 사용할 수 없습니다.'});
       const controller = new AbortController();

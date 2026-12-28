@@ -6,7 +6,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { createApp } from '../server/app.js';
 import { openDb } from '../server/db.js';
-import { createHub } from '../server/hub.js';
+import { createHub, UserError } from '../server/hub.js';
 
 const TOKEN = 'a'.repeat(48);
 const echo = {
@@ -18,12 +18,12 @@ const echo = {
   }),
 };
 
-async function start({ agents = [{ id: 'echo', name: 'Echo', installed: true }], browse, openLogin, usage } = {}) {
+async function start({ agents = [{ id: 'echo', name: 'Echo', installed: true }], browse, openLogin, usage, avatars } = {}) {
   const rooms = fs.mkdtempSync(path.join(os.tmpdir(), 'moyeotalk-app-'));
   const db = openDb(':memory:');
   const hub = createHub({ db, config: { rooms, maxAutoTurns: 8 }, adapters: [echo] });
   hub.setAgents(agents);
-  const app = createApp({ hub, config: { dataDir: rooms, maxAutoTurns: 8 }, token: TOKEN, rescan: async () => hub.agents(), choose: async () => null, browse, openLogin, usage });
+  const app = createApp({ hub, config: { dataDir: rooms, maxAutoTurns: 8 }, token: TOKEN, rescan: async () => hub.agents(), choose: async () => null, browse, openLogin, usage, avatars });
   await new Promise((resolve) => app.server.listen(0, '127.0.0.1', resolve));
   const { port } = app.server.address();
   /** One HTTP request with full control over the headers (fetch cannot set Host). */
@@ -56,6 +56,29 @@ test('only the launch token opens the door', async () => {
   await s.stop();
 });
 
+test('테마는 앱 전체에 저장하고 시작 화면에는 유효한 실행 주소로만 전달한다', async t => {
+  const s = await start();
+  t.after(s.stop);
+  const state = async () => (await s.call('GET', '/api/state')).json;
+  const change = (theme, auth = true) => s.call('PATCH', '/api/theme', { body: { theme }, auth });
+  assert.equal((await state()).theme, 'system');
+  assert.equal((await change('dark', false)).status, 401);
+  const events = [];
+  s.hub.subscribe((type, data) => { if (type === 'theme') events.push(data.theme); });
+  for (const theme of ['dark', 'light', 'system']) {
+    assert.deepEqual((await change(theme)).json, { theme });
+    assert.equal((await state()).theme, theme);
+    const page = await s.call('GET', '/?t=' + TOKEN, { auth: false });
+    assert.ok(page.text.includes('data-theme="' + theme + '"'));
+    assert.match((await s.call('GET', '/', { auth: false })).text, /data-theme="system"/);
+    for (const invalid of [null, 'dusk', ['dark'], '" onload="alert(1)']) {
+      assert.equal((await change(invalid)).status, 400);
+    }
+    assert.equal((await state()).theme, theme);
+  }
+  assert.deepEqual(events, ['dark', 'light', 'system']);
+});
+
 test('other sites cannot reach it, even with the cookie', async () => {
   const s = await start();
   assert.equal((await s.call('GET', '/api/state', { headers: { Host: 'evil.example' } })).status, 403, 'DNS rebinding');
@@ -84,6 +107,9 @@ test('rooms, messages and friendly errors over the API', async () => {
   assert.equal((await s.call('POST', '/api/rooms', { body: { name: 'x'.repeat(2_000_000), memberIds: ['echo'] } })).status, 413);
 
   const { room } = (await s.call('POST', '/api/rooms', { body: { name: '시험', memberIds: ['echo'] } })).json;
+  // "The user is typing" is only a head start for the AIs: it never fails, not even for a room that is gone.
+  assert.equal((await s.call('POST', `/api/rooms/${room.id}/warm`)).status, 200);
+  assert.equal((await s.call('POST', '/api/rooms/no-such-room/warm')).status, 200);
   assert.equal((await s.call('POST', `/api/rooms/${room.id}/messages`, { body: { text: '안녕' } })).status, 200);
   for (let i = 0; i < 200 && s.hub.busy(); i++) await new Promise((r) => setTimeout(r, 5));
   const { messages } = (await s.call('GET', `/api/rooms/${room.id}/messages`)).json;
@@ -178,5 +204,41 @@ test('models and usage: only what the AI itself offers can be chosen', async () 
   fail = true;
   assert.match((await set({ model: 'big' })).json.error, /모델 목록을 불러오지 못해/);
   assert.equal((await set({})).status, 200, 'going back to the default needs no list');
+  await s.stop();
+});
+
+test('profile pictures: one per AI, kept by the store, and every open window hears of a change', async () => {
+  const kept = {};
+  const avatars = {
+    all: () => ({ ...kept }),
+    save: (id, image) => { if (!image.startsWith('data:image/png;base64,')) throw new UserError('PNG, JPG, WebP 그림만 쓸 수 있습니다.'); kept[id] = image; },
+    remove: (id) => { delete kept[id]; },
+  };
+  const s = await start({ avatars });
+  const heard = [];
+  s.hub.subscribe(() => {}); // the hub's own events are not what carries this
+  const events = await fetch(`http://127.0.0.1:${s.port}/api/events?t=${TOKEN}`);
+  const reader = events.body.getReader();
+  const listen = (async () => { for (;;) { const { done, value } = await reader.read(); if (done) return; heard.push(Buffer.from(value).toString()); } })();
+
+  const picture = 'data:image/png;base64,iVBORw0KGgo=';
+  assert.deepEqual((await s.call('GET', '/api/state')).json.avatars, {});
+  const saved = await s.call('PUT', '/api/agents/echo/avatar', { body: { image: picture } });
+  assert.equal(saved.status, 200);
+  assert.deepEqual(saved.json.avatars, { echo: picture });
+  assert.deepEqual((await s.call('GET', '/api/state')).json.avatars, { echo: picture });
+  for (let i = 0; i < 100 && !heard.join('').includes('event: avatars'); i++) await new Promise((r) => setTimeout(r, 5));
+  assert.match(heard.join(''), /event: avatars/);
+
+  const refused = await s.call('PUT', '/api/agents/echo/avatar', { body: { image: 'data:image/svg+xml;base64,PHN2Zz4=' } });
+  assert.equal(refused.status, 400);
+  assert.match(refused.json.error, /그림만/);
+  assert.equal((await s.call('PUT', '/api/agents/nobody/avatar', { body: { image: picture } })).status, 400, 'an AI the program does not know gets no picture');
+  assert.equal((await s.call('PUT', '/api/agents/echo/avatar', { body: {} })).status, 400);
+  assert.equal((await s.call('PUT', '/api/agents/echo/avatar', { auth: false, body: { image: picture } })).status, 401);
+
+  assert.deepEqual((await s.call('DELETE', '/api/agents/echo/avatar')).json.avatars, {});
+  await reader.cancel();
+  await listen;
   await s.stop();
 });

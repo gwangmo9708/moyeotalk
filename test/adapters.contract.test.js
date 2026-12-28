@@ -171,30 +171,162 @@ test('단발 CLI 제한 시간 초과는 사용자 중단과 구분한다', {tim
 });
 
 // Exercise the real NDJSON parser and request correlation without a model or credentials.
-function protocol(handler, mode='ask', extra={}, runtime={}) {
+function mockServer(onPacket) {
   const child = Object.assign(new EventEmitter(), {
     stdin:new PassThrough(), stdout:new PassThrough(), stderr:new PassThrough(),
     kill(){ this.emit('exit',0); this.emit('close',0); },
   });
-  const sent = [];
   const write = data => child.stdout.write(JSON.stringify(data)+'\n');
   child.stdin.setEncoding('utf8').on('data',line=>{
     const msg = JSON.parse(line);
+    queueMicrotask(()=>onPacket(msg,write,child));
+  });
+  return child;
+}
+
+function protocol(handler, mode='ask', extra={}, runtime={}) {
+  const sent = [];
+  const child = mockServer((msg,write,child)=>{
     sent.push(msg);
-    queueMicrotask(()=>{
-      const reply = result => write({id:msg.id,result});
-      if (msg.method==='initialize') reply({});
-      else if (msg.method==='thread/start' || msg.method==='thread/resume') reply({thread:{id:'thread'}});
-      else if (msg.method==='turn/start') reply({turn:{id:'turn'}});
-      else if (msg.method==='turn/interrupt') reply({});
-      handler(msg,write,child);
-    });
+    const reply = result => write({id:msg.id,result});
+    if (msg.method==='initialize') reply({});
+    else if (msg.method==='config/read') reply({config:{},origins:{}});
+    else if (msg.method==='thread/start' || msg.method==='thread/resume') reply({thread:{id:'thread'}});
+    else if (msg.method==='turn/start') reply({turn:{id:'turn'}});
+    else if (msg.method==='turn/interrupt') reply({});
+    handler(msg,write,child);
   });
   const adapter = createCodexAdapter({executable:'mock', spawn:()=>child,...runtime});
   return {...setup(adapter,mode,extra), sent,adapter,child};
 }
 const context = {threadId:'thread',turnId:'turn'};
 const finish = (write,status='completed') => write({method:'turn/completed',params:{threadId:'thread',turn:{id:'turn',status}}});
+
+function warming({failFirst=false,idleMs,opts={},hold,config={}}={}) {
+  const sent = [], children = [], launches = [];
+  const adapter = createCodexAdapter({executable:'mock',idleMs,spawn:(_exe,args)=>{
+    launches.push(args);
+    if (failFirst==='spawn' && launches.length===1) throw Error('spawn failed');
+    const first = !children.length;
+    const child = mockServer(async (msg,write,proc)=>{
+      sent.push(msg);
+      const reply = result=>write({id:msg.id,result});
+      if (msg.method==='initialize') reply({});
+      if (msg.method==='config/read') reply(config);
+      if (msg.method==='thread/start'||msg.method==='thread/resume') {
+        if (hold) await hold.promise;
+        if (first && failFirst==='close') return proc.emit('close',1);
+        if (first && failFirst==='rpc') return write({id:msg.id,error:{message:'prepare failed'}});
+        reply({thread:{id:'thread'}});
+      }
+      if (msg.method==='turn/start') { reply({turn:{id:'turn'}});finish(write); }
+    });
+    children.push(child);
+    return child;
+  }});
+  return {...setup(adapter,'ask',opts),sent,children,launches};
+}
+
+test('Codex 준비와 전송은 연결 하나를 공유하고 실제 전송 시에만 스레드 ID를 전달한다', {timeout:3000},async()=>{
+  for (const simultaneous of [false,true]) {
+    const {session,sent,children,events}=warming();
+    const preparing=Promise.all([session.prepare(),session.prepare()]);
+    if (!simultaneous) {
+      await preparing;
+      await session.prepare();
+      assert.equal(sent.filter(m=>m.method==='turn/start').length,0);
+      assert.deepEqual(events,[]);
+    }
+    await Promise.all([preparing,session.send('only once'),session.prepare()]);
+    assert.equal(children.length,1);
+    assert.equal(sent.filter(m=>m.method==='thread/start').length,1);
+    assert.equal(sent.filter(m=>m.method==='turn/start').length,1);
+    assert.deepEqual(events,[{type:'session',resumeId:'thread'},{type:'done',status:'completed'}]);
+    await session.stop();
+  }
+});
+
+test('Codex 준비 실패와 도중 연결 종료는 조용히 정리하고 전송에서 다시 연결한다', {timeout:3000},async()=>{
+  for (const failFirst of ['close','rpc','spawn']) {
+    const {session,events,children,sent,launches}=warming({failFirst});
+    const ready=session.prepare();
+    if (failFirst==='rpc') { await ready;assert.deepEqual(events,[]); }
+    await Promise.all([ready,session.send('retry')]);
+    assert.equal(launches.length,2);
+    if (failFirst!=='spawn') assert.ok(children[0].stdin.destroyed);
+    assert.equal(sent.filter(m=>m.method==='turn/start').length,1);
+    assert.deepEqual(events.map(e=>e.type),['session','done']);
+    assert.equal(events.at(-1).status,'completed');
+    await session.stop();
+  }
+});
+
+test('Codex 준비를 기다리는 전송을 취소하면 입력을 보내지 않고 다음 전송을 받는다', {timeout:3000},async()=>{
+  const hold=Promise.withResolvers();
+  const {session,sent,events,children}=warming({hold});
+  const ready=session.prepare();
+  const sending=session.send('cancelled');
+  await sleep(10);
+  assert.equal(sent.at(-1).method,'thread/start');
+  await session.interrupt();
+  hold.resolve();
+  await Promise.all([sending,ready]);
+  assert.deepEqual(events,[{type:'done',status:'interrupted'}]);
+  assert.ok(children[0].stdin.destroyed);
+  await Promise.all([session.send('next'),session.prepare()]);
+  assert.equal(children.length,2);
+  assert.deepEqual(sent.filter(m=>m.method==='turn/start').map(m=>m.params.input[0].text),['next']);
+  assert.equal(events.at(-1).status,'completed');
+  await session.stop();
+});
+
+test('Codex 준비만 한 프로세스도 유휴 종료하며 빈 스레드와 실제 대화를 구별한다', {timeout:3000},async()=>{
+  const {session,sent,children,events}=warming({idleMs:30});
+  await session.prepare();
+  await sleep(80);
+  assert.ok(children[0].stdin.destroyed);
+  assert.deepEqual(events,[]);
+  await session.send('first');
+  await sleep(80);
+  assert.ok(children[1].stdin.destroyed);
+  await session.prepare();
+  await session.send('second');
+  assert.deepEqual(sent.filter(m=>m.method.startsWith('thread/')).map(m=>m.method),['thread/start','thread/start','thread/resume']);
+  assert.equal(sent.at(-1).params.threadId,'thread');
+  await session.stop();
+});
+
+test('Codex 준비 도중 stop하면 전송 없이 닫고 다시 준비하지 않는다', {timeout:3000},async()=>{
+  const hold=Promise.withResolvers();
+  const {session,events,children}=warming({hold});
+  const ready=session.prepare();
+  await sleep(10);
+  await session.stop();
+  hold.resolve();
+  await ready;
+  await session.prepare();
+  assert.equal(children.length,1);
+  assert.ok(children[0].stdin.destroyed);
+  assert.deepEqual(events,[]);
+});
+
+test('Codex 방 전용 설정은 개인 MCP만 끄고 프로젝트·관리 설정·권한 정책은 유지한다',async()=>{
+  const layer=type=>({name:{type}});
+  const config={config:{mcp_servers:{personal:{},shared:{},managed:{},other:{}}},origins:{
+    'mcp_servers.personal.command':layer('user'),'mcp_servers.shared.url':layer('project'),
+    'mcp_servers.managed.command':layer('system'),'mcp_servers.other.command':layer('user'),
+    'mcp_servers.other.enabled':layer('enterpriseManaged'),
+  }};
+  const {session,sent,launches}=warming({config,opts:{resumeId:'thread',model:'fast'}});
+  await session.prepare();
+  const resume=sent.find(m=>m.method==='thread/resume').params;
+  assert.equal(resume.model,'fast');
+  assert.equal(resume.sandbox,'read-only');
+  assert.deepEqual(Object.keys(resume.config).filter(k=>k.startsWith('mcp_servers.')),['mcp_servers.personal.enabled']);
+  assert.equal(resume.config['mcp_servers.personal.enabled'],false);
+  assert.ok(launches[0].includes('hooks') && launches[0].includes('plugins'));
+  await session.stop();
+});
 
 test('Codex 모델·강도는 시작과 재개에 적용하고 기본 설정 필드는 생략한다',async()=>{
   for (const options of [{},{model:'custom',effort:'high'},{resumeId:'thread',model:'new',effort:'low'},
@@ -204,12 +336,14 @@ test('Codex 모델·강도는 시작과 재개에 적용하고 기본 설정 필
     },'ask',options);
     await session.send('test');
     await session.stop();
-    assert.equal(sent[2].method,options.resumeId?'thread/resume':'thread/start');
-    assert.equal(sent[2].params.threadId,options.resumeId);
-    assert.equal(sent[2].params.model,options.model);
-    assert.equal(sent[3].params.threadId,'thread');
-    assert.equal(sent[3].params.model,options.model);
-    assert.equal(sent[3].params.effort,options.effort);
+    const thread = sent.find(m=>m.method.startsWith('thread/'));
+    const turn = sent.find(m=>m.method==='turn/start');
+    assert.equal(thread.method,options.resumeId?'thread/resume':'thread/start');
+    assert.equal(thread.params.threadId,options.resumeId);
+    assert.equal(thread.params.model,options.model);
+    assert.equal(turn.params.threadId,'thread');
+    assert.equal(turn.params.model,options.model);
+    assert.equal(turn.params.effort,options.effort);
     assert.equal(events[0].resumeId,'thread');
     assert.equal(events.at(-1).status,'completed');
   }
@@ -327,13 +461,13 @@ test('Codex 재개, 스트리밍, 승인과 질문의 원래 RPC id 반환', {ti
   assert.equal(session.respondApproval(a.id,'allowSession'),true);
   assert.equal(session.respondQuestion((await q).id,{name:'모여톡'}),true);
   await job;
-  assert.deepEqual(sent.slice(0,4).map(x=>x.method),['initialize','initialized','thread/resume','turn/start']);
-  assert.equal(sent[2].params.threadId,'thread');
-  assert.equal(sent[2].params.sandbox,'read-only');
-  assert.equal(sent[2].params.approvalPolicy,'on-request');
-  assert.equal(sent[4].id,1);
-  assert.equal(sent[4].result.decision,'acceptForSession');
-  assert.deepEqual(sent[5],{id:'q',result:{answers:{name:{answers:['모여톡']}}}});
+  assert.deepEqual(sent.slice(0,5).map(x=>x.method),['initialize','initialized','config/read','thread/resume','turn/start']);
+  assert.equal(sent[3].params.threadId,'thread');
+  assert.equal(sent[3].params.sandbox,'read-only');
+  assert.equal(sent[3].params.approvalPolicy,'on-request');
+  assert.equal(sent[5].id,1);
+  assert.equal(sent[5].result.decision,'acceptForSession');
+  assert.deepEqual(sent[6],{id:'q',result:{answers:{name:{answers:['모여톡']}}}});
   assert.deepEqual(events.map(e=>e.type),['session','delta','approval','approvalResolved','question','message','done']);
   await session.stop();
 });
@@ -366,8 +500,9 @@ test('Codex ask는 읽기 전용 샌드박스를 사용하고 승인 카드에 �
     await session.stop();
     assert.equal(card.title,'명령 실행');
     assert.equal(card.detail,expected);
-    assert.equal(sent[2].params.sandbox,'read-only');
-    assert.equal(sent[2].params.approvalPolicy,'on-request');
+    const thread = sent.find(m=>m.method==='thread/start');
+    assert.equal(thread.params.sandbox,'read-only');
+    assert.equal(thread.params.approvalPolicy,'on-request');
   }
 });
 
@@ -425,9 +560,9 @@ test('Codex readonly는 파일 및 권한 요청을 모두 거절한다', {timeo
     } else if (msg.result?.permissions) finish(write);
   },'readonly');
   await session.send('test');
-  assert.equal(sent[2].params.approvalPolicy,'untrusted');
-  assert.equal(sent[4].result.decision,'decline');
-  assert.deepEqual(sent[5].result.permissions,{});
+  assert.equal(sent.find(m=>m.method==='thread/start').params.approvalPolicy,'untrusted');
+  assert.equal(sent.at(-2).result.decision,'decline');
+  assert.deepEqual(sent.at(-1).result.permissions,{});
   assert.equal(events.filter(e=>e.by==='auto' && e.decision==='deny').length,2);
   await session.stop();
 });
@@ -443,8 +578,9 @@ test('Codex 중단 시 승인 폐기, 종료 신호가 중복돼도 done 한 번
   await session.interrupt();
   await job;
   await session.stop();
-  assert.equal(sent[2].params.sandbox,'workspace-write');
-  assert.equal(sent[2].params.approvalPolicy,'on-request');
+  const thread = sent.find(m=>m.method==='thread/start');
+  assert.equal(thread.params.sandbox,'workspace-write');
+  assert.equal(thread.params.approvalPolicy,'on-request');
   assert.equal(session.respondApproval(a.id,'allow'),false);
   assert.deepEqual(events.filter(e=>e.type==='done'),[{type:'done',status:'interrupted'}]);
 });

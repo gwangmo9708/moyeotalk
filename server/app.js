@@ -44,9 +44,11 @@ export function openInBrowser(url) {
 
 const EFFORT_NAMES = { none: '없음', minimal: '최소', low: '낮음', medium: '보통', high: '높음', xhigh: '매우 높음', max: '최대', ultra: '울트라' };
 /** Stands in when nothing can report models or usage (tests, or a build without that part). */
+/** Stands in when nothing keeps profile pictures (tests): every AI shows its drawn face. */
+const NO_AVATARS = { all: () => ({}), save: () => { throw new UserError('프로필 사진을 저장할 수 없습니다.'); }, remove: () => {} };
 const NO_USAGE = { snapshot: () => ({}), refresh: async () => ({}), models: async () => ({ models: [] }) };
 
-export function createApp({ hub, config, token, rescan, choose = pickFolder, browse = openInBrowser, openLogin = async () => {}, usage = NO_USAGE, log = () => {} }) {
+export function createApp({ hub, config, token, rescan, choose = pickFolder, browse = openInBrowser, openLogin = async () => {}, usage = NO_USAGE, avatars = NO_AVATARS, log = () => {} }) {
   const clients = new Set();
   let lastClientAt = Date.now();
 
@@ -89,11 +91,15 @@ export function createApp({ hub, config, token, rescan, choose = pickFolder, bro
     }
   }
 
-  function serveFile(res, urlPath) {
+  function serveFile(res, urlPath, launchToken) {
     const rel = urlPath === '/' ? 'index.html' : decodeURIComponent(urlPath.slice(1));
     const file = path.resolve(WEB_DIR, rel);
     if (!file.startsWith(WEB_DIR + path.sep) || !fs.existsSync(file) || !fs.statSync(file).isFile()) throw new HttpError(404, '찾을 수 없습니다.');
-    send(res, 200, fs.readFileSync(file), {
+    // Paint the chosen theme before the first API response, even when the port changes.
+    const content = rel === 'index.html' && sameToken(launchToken)
+      ? fs.readFileSync(file, 'utf8').replace('data-theme="system"', `data-theme="${hub.theme()}"`)
+      : fs.readFileSync(file);
+    send(res, 200, content, {
       'Content-Type': TYPES[path.extname(file)] ?? 'application/octet-stream',
       'Content-Security-Policy': "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'",
     });
@@ -107,7 +113,11 @@ export function createApp({ hub, config, token, rescan, choose = pickFolder, bro
   };
 
   const routes = [
-    ['GET', /^\/api\/state$/, () => ({ app: APP_NAME, agents: hub.agents(), rooms: hub.rooms(), dataDir: config.dataDir, maxAutoTurns: config.maxAutoTurns })],
+    ['GET', /^\/api\/state$/, () => ({ app: APP_NAME, theme: hub.theme(), avatars: avatars.all(), agents: hub.agents(), rooms: hub.rooms(), dataDir: config.dataDir, maxAutoTurns: config.maxAutoTurns })],
+    ['PATCH', /^\/api\/theme$/, (_, { theme }) => {
+      hub.setTheme(theme);
+      return { theme };
+    }],
     ['POST', /^\/api\/agents\/rescan$/, async () => ({ agents: await rescan() })],
     ['POST', /^\/api\/agents\/([\w-]+)\/install-page$/, async (m) => {
       const { url } = agentFor(m[1]).setup.install;
@@ -130,6 +140,20 @@ export function createApp({ hub, config, token, rescan, choose = pickFolder, bro
     ['GET', /^\/api\/agents\/([\w-]+)\/models$/, async (m) => {
       if (!hub.agents().some((a) => a.id === m[1])) throw new HttpError(404, '그런 AI를 찾지 못했습니다.');
       return usage.models(m[1]);
+    }],
+    // A profile picture is one per AI for the whole program. The window sends a small picture it has already cut
+    // square; the store checks it again, because what a page sends is never taken on trust.
+    ['PUT', /^\/api\/agents\/([\w-]+)\/avatar$/, async (m, body) => {
+      if (!hub.agents().some((a) => a.id === m[1])) throw new UserError('알 수 없는 AI입니다.');
+      if (typeof body.image !== 'string' || !body.image) throw new UserError('그림을 골라 주세요.');
+      await avatars.save(m[1], body.image);
+      broadcast('avatars', { avatars: avatars.all() });
+      return { avatars: avatars.all() };
+    }],
+    ['DELETE', /^\/api\/agents\/([\w-]+)\/avatar$/, async (m) => {
+      await avatars.remove(m[1]);
+      broadcast('avatars', { avatars: avatars.all() });
+      return { avatars: avatars.all() };
     }],
     ['GET', /^\/api\/usage$/, () => ({ usage: usage.snapshot() })],
     ['POST', /^\/api\/usage\/refresh$/, async () => ({ usage: await usage.refresh(undefined, { force: true }) })],
@@ -162,6 +186,8 @@ export function createApp({ hub, config, token, rescan, choose = pickFolder, bro
     }],
     ['POST', /^\/api\/rooms\/([\w-]+)\/messages$/, (m, body) => ({ message: hub.postMessage(m[1], body.text) })],
     ['POST', /^\/api\/rooms\/([\w-]+)\/read$/, (m) => { hub.markRead(m[1]); return {}; }],
+    // The user started typing: the room's AIs start up now, so the message does not wait for them.
+    ['POST', /^\/api\/rooms\/([\w-]+)\/warm$/, (m) => { hub.warm(m[1]); return {}; }],
     ['POST', /^\/api\/rooms\/([\w-]+)\/stop$/, async (m) => ({ stopped: await hub.stop(m[1]) })],
     ['POST', /^\/api\/rooms\/([\w-]+)\/members$/, (m, body) => { hub.invite(m[1], String(body.agentId ?? '')); return {}; }],
     ['DELETE', /^\/api\/rooms\/([\w-]+)\/members\/([\w-]+)$/, async (m) => { await hub.kick(m[1], m[2]); return {}; }],
@@ -185,7 +211,7 @@ export function createApp({ hub, config, token, rescan, choose = pickFolder, bro
     if (!url.pathname.startsWith('/api/')) {
       // The page itself holds no secrets; everything it can do goes through the API below.
       if (req.method !== 'GET') throw new HttpError(405, '허용되지 않은 요청입니다.');
-      return serveFile(res, url.pathname);
+      return serveFile(res, url.pathname, url.searchParams.get('t'));
     }
     // The launch token travels in a header (in the address for the event stream, which cannot set headers),
     // never in a cookie: a cookie for 127.0.0.1 would also be sent to other programs' local servers.

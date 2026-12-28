@@ -17,7 +17,7 @@
  * @typedef {{available:boolean, reason?:string, plan?:string|null, windows:UsageWindow[]}} Usage
  * @typedef {{roomId:string, cwd:string, permissionMode:PermissionMode, resumeId?:string, instructions?:string,
  *   model?:string, effort?:string, onEvent:(ev:AdapterEvent)=>void}} SessionOptions
- * @typedef {{send:(text:string)=>Promise<void>, respondApproval:(id:string, decision:Decision)=>boolean,
+ * @typedef {{prepare?:()=>Promise<void>, send:(text:string)=>Promise<void>, respondApproval:(id:string, decision:Decision)=>boolean,
  *   respondQuestion:(id:string, answers:Record<string,string|string[]>)=>boolean,
  *   interrupt:()=>Promise<void>, stop:()=>Promise<void>}} Session
  * @typedef {{installed:boolean, version:string|null, path:string|null, loggedIn:boolean|null, note:string}} Detection

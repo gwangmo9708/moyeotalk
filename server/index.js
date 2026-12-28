@@ -10,6 +10,7 @@ import { openDb } from './db.js';
 import { detectAll } from './detect.js';
 import { createHub } from './hub.js';
 import { openLogin, setupFor } from './setup.js';
+import { createAvatarStore } from './avatars.js';
 import { createUsageService } from './usage.js';
 import { getAdapters } from './adapters/index.js';
 
@@ -100,7 +101,7 @@ usage = createUsageService({
   onChange: (snapshot) => app.broadcast('usage', { usage: snapshot }),
   log,
 });
-const app = createApp({ hub, config, token, rescan, openLogin, usage, log });
+const app = createApp({ hub, config, token, rescan, openLogin, usage, avatars: createAvatarStore({ dir: config.avatars }), log });
 
 let closing = false;
 async function shutdown(reason) {

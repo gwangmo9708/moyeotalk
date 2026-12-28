@@ -18,6 +18,11 @@
   model과 effort는 모델과 추론 강도의 ID다. 생략하면 해당 AI의 기본 설정을 따른다.
   설정은 방별·멤버별로 저장하며, 변경하면 기존 세션을 닫고 다음 차례에 같은 resumeId와 새 설정으로 재개한다.
   Codex는 thread/start 또는 thread/resume에 model을, turn/start에 model과 effort를 지정한다.
+- `session.prepare?.()`는 선택 기능이다. 입력을 보내지 않고 미리 연결하며 반환한 Promise는 실패해도 resolve한다.
+  여러 번 호출하거나 send와 겹쳐도 같은 준비 작업을 공유한다. 이미 연결됐거나 턴 진행 중이면 아무 일도 하지 않는다.
+  준비 자체는 done이나 error를 발생시키지 않는다. 실패하면 send가 연결을 다시 시도한다. stop은 준비 중인 연결도 닫는다.
+  Codex는 thread/start 또는 thread/resume까지만 실행하며 첫 send에서 session 이벤트를 보낸 뒤 turn/start를 호출한다.
+  준비 완료는 스레드가 열렸다는 뜻이며 모든 외부 도구가 시작됐다는 보장은 없다.
 - `await session.send(text)`는 턴 단위다. 호출자는 직렬화한다. 실패도 done으로 알리고 resolve한다.
   onEvent는 동기 콜백이며 예외를 던지지 않아야 한다. DB 저장 순서는 호출자가 보장한다.
 - `respondApproval(id, 'allow'|'allowSession'|'deny')`, `respondQuestion(id, { [questionId]: string[] })`는
@@ -85,10 +90,18 @@ type Usage = {
 Codex가 해석할 수 없는 출력은 건너뛰고 턴당 한 번만 비치명적 error를 보낸다.
 진행 중 10분 동안 응답이 없을 때도 비치명적 error를 보내며 턴은 계속 유지한다.
 사용자의 승인이나 답변을 기다리는 동안에는 이 시간을 세지 않는다.
+반면 진행 중인 턴 없이 idleMs(기본 10분)가 지나면 준비만 한 경우에도 Codex 프로세스를 닫는다.
+다시 연결할 때 실제 대화가 있으면 기존 ID로 재개한다. 아직 입력을 받지 않은 새 스레드는 새로 연다.
 
 ## 권한과 한계
 
 Codex는 stdio app-server를 세션별로 실행한다. thread/start 또는 thread/resume 때 동일한 cwd와 정책을 지정한다.
+방 프로세스에서만 `--disable hooks --disable plugins`를 적용한다. 프로젝트의 훅과 플러그인도 함께 꺼진다.
+MCP는 `config/read`의 출처 정보로 개인 설정에서만 온 서버를 확인해 스레드별로
+`mcp_servers.<이름>.enabled=false`를 지정한다. 이름은 영문·숫자·하이픈·밑줄만 처리한다.
+프로젝트·관리 설정과 섞이거나 출처가 불분명한 서버는 유지한다. 조회 실패나 1.5초 초과 시에도 기존 MCP 설정을 유지한다.
+개인 설정 파일은 수정하지 않는다. 모델 목록·사용량 조회에는 이 방 전용 옵션을 적용하지 않는다.
+
 readonly는 read-only와 untrusted 조합에서 올라오는 승인 요청을 자동 거절한다.
 ask는 read-only와 on-request로 시작한다. 읽기 전용 샌드박스 안에서 허용되는 명령은 자동 실행하며,
 쓰기 등 추가 권한을 Codex가 요청할 때 승인 카드를 표시한다. 모든 명령에 승인을 요구하는 모드는 아니다.

@@ -7,19 +7,36 @@ import { createClaudeAdapter, describeTool, detectClaude, toModelList, toUsage }
 import { isAdapterEvent } from '../server/adapters/contract.js';
 
 /**
- * A stand-in for the SDK's query(): `play(options, text)` is an async generator of SDK messages.
- * It records the options it was called with and whether interrupt() was used.
+ * A stand-in for the SDK's query(): one call is one running Claude Code, which answers each message it is sent
+ * until its input closes. `play(options, text, stopped, message)` is an async generator of the SDK messages of one turn.
+ * It records the options of each start, how often interrupt() was used, and how many programs have exited.
  */
-function fakeSdk(play) {
-  const seen = { calls: [], interrupted: 0 };
+function fakeSdk(play, { exitMs = 0, lastWords = null, earlyInit = false } = {}) {
+  const seen = { calls: [], interrupted: 0, exited: 0, leaving: 0, received: [] };
   const query = ({ prompt, options }) => {
     seen.calls.push(options);
     let stop;
-    const stopped = new Promise((resolve) => { stop = resolve; });
+    let stopped = new Promise((resolve) => { stop = resolve; });
+    const input = prompt[Symbol.asyncIterator]();
     const stream = (async function* () {
-      const first = await prompt[Symbol.asyncIterator]().next();
-      yield { type: 'system', subtype: 'init', session_id: 'session-1' };
-      yield* play(options, first.value.message.content, stopped);
+      try {
+        if (earlyInit) yield { type: 'system', subtype: 'init', session_id: options.resume ?? 'session-1' };
+        for (let turn = 0; ; turn++) {
+          const next = await input.next();
+          if (next.done) {
+            seen.leaving += 1;
+            if (exitMs) await new Promise((r) => setTimeout(r, exitMs));
+            if (lastWords) yield say(lastWords);
+            return;
+          }
+          seen.received.push(next.value.message.content);
+          if (!turn && !earlyInit) yield { type: 'system', subtype: 'init', session_id: options.resume ?? 'session-1' };
+          yield* play(options, next.value.message.content, stopped, next.value);
+          stopped = new Promise((resolve) => { stop = resolve; });
+        }
+      } finally {
+        seen.exited += 1;
+      }
     })();
     stream.interrupt = async () => { seen.interrupted += 1; stop(); };
     return stream;
@@ -30,9 +47,10 @@ const say = (text) => ({ type: 'assistant', parent_tool_use_id: null, message: {
 const ok = { type: 'result', subtype: 'success', is_error: false };
 
 function open(play, opts = {}) {
-  const { query, seen } = fakeSdk(play);
+  const { idleMs, exitMs, lastWords, earlyInit, ...rest } = opts;
+  const { query, seen } = fakeSdk(play, { exitMs, lastWords, earlyInit });
   const events = [];
-  const session = createClaudeAdapter({ query }).createSession({ roomId: 'r', cwd: 'C:\\work', permissionMode: 'ask', instructions: '규칙', onEvent: (ev) => events.push(ev), ...opts });
+  const session = createClaudeAdapter({ query, idleMs }).createSession({ roomId: 'r', cwd: 'C:\\work', permissionMode: 'ask', instructions: '규칙', onEvent: (ev) => events.push(ev), ...rest });
   return { session, events, seen, types: () => events.map((e) => e.type) };
 }
 
@@ -55,7 +73,88 @@ test('a plain reply: session id, streamed text, the finished message, done', asy
   assert.deepEqual(options.disallowedTools, []);
 
   await t.session.send('두 번째');
-  assert.equal(t.seen.calls[1].resume, 'session-1', 'the next turn continues the same Claude session');
+  assert.equal(t.seen.calls.length, 1, 'the next turn goes to the Claude Code that is already running');
+  assert.equal(t.events.at(-2).text, '안녕: 두 번째');
+  assert.equal(t.events.at(-1).status, 'completed');
+  await t.session.stop();
+  assert.equal(t.seen.exited, 1, 'stopping the session lets Claude Code go, and waits until it has gone');
+});
+
+const until = async (check) => { for (let i = 0; i < 500 && !check(); i++) await new Promise((r) => setTimeout(r, 2)); assert.ok(check(), 'waited too long'); };
+
+test('prepare starts Claude Code before anything is said, and says nothing to it', async () => {
+  const t = open(async function* (options, text) { yield say(text); yield ok; });
+  await Promise.all([t.session.prepare(), t.session.prepare()]);
+  assert.equal(t.seen.calls.length, 1, 'asked twice, started once');
+  assert.deepEqual(t.events, [], 'nothing was sent, so nothing comes back');
+  await t.session.send('첫 메시지');
+  assert.equal(t.seen.calls.length, 1, 'the first message uses the Claude Code that was prepared');
+  assert.deepEqual(t.types(), ['session', 'message', 'done']);
+  await t.session.stop();
+  await t.session.prepare(); // a stopped session is not started again
+  assert.equal(t.seen.calls.length, 1);
+});
+
+test('a Claude Code left idle is let go, and the next message starts one that continues the conversation', async () => {
+  const t = open(async function* (options, text) { yield say(text); yield ok; }, { idleMs: 20 });
+  await t.session.send('하나');
+  await until(() => t.seen.exited === 1);
+  await t.session.send('둘');
+  assert.equal(t.seen.calls.length, 2);
+  assert.equal(t.seen.calls[1].resume, 'session-1', 'the new one picks the same conversation up');
+  assert.equal(t.events.at(-1).status, 'completed');
+  await t.session.stop();
+});
+
+test('a Claude Code that died between messages is started again', async () => {
+  let crash;
+  const t = open(async function* (options, text) {
+    yield say(text); yield ok;
+    if (text === '하나') { await new Promise((resolve) => { crash = resolve; }); throw new Error('꺼짐'); }
+  });
+  await t.session.send('하나');
+  crash();
+  await until(() => t.seen.exited === 1);
+  await t.session.send('둘');
+  assert.equal(t.seen.calls.length, 2);
+  assert.deepEqual(t.events.slice(-2).map((e) => e.type), ['message', 'done']);
+  assert.equal(t.events.at(-1).status, 'completed');
+  assert.ok(!t.events.some((e) => e.type === 'error'), 'dying while nobody is waiting is not reported as a failed answer');
+  await t.session.stop();
+});
+
+test('a turn Claude Code started by itself does not end the turn that is waiting for an answer', async () => {
+  const t = open(async function* (options, text, stopped, message) {
+    if (text === '둘') {
+      // A background command finished: Claude Code reports on it first, in a turn nobody asked for.
+      yield say('백그라운드 작업이 끝났습니다');
+      yield { ...ok };
+    }
+    yield say(text);
+    yield { ...ok, user_message_uuid: message.uuid };
+  });
+  await t.session.send('하나');
+  await t.session.send('둘');
+  assert.equal(t.events.at(-2).text, '둘', 'the turn ends with the answer to its own message');
+  await t.session.stop();
+});
+
+test('after a stop the next message starts a fresh Claude Code on the same conversation', async () => {
+  const t = open(async function* (options, text, stopped) {
+    if (text === '긴 글') { await stopped; yield { type: 'result', subtype: 'error_during_execution', is_error: true }; return; }
+    yield say(text); yield ok;
+  });
+  const turn = t.session.send('긴 글');
+  await until(() => t.events.some((e) => e.type === 'session'));
+  await t.session.interrupt();
+  await turn;
+  assert.equal(t.events.at(-1).status, 'interrupted');
+  assert.equal(t.seen.exited, 1, 'the stopped Claude Code is gone before the turn is reported over');
+  await t.session.send('다시');
+  assert.equal(t.seen.calls.length, 2);
+  assert.equal(t.seen.calls[1].resume, 'session-1');
+  assert.equal(t.events.at(-1).status, 'completed');
+  await t.session.stop();
 });
 
 test('a tool that needs approval waits for the user, then runs with their answer', async () => {
@@ -258,4 +357,64 @@ test('usage: plan windows become "how much is used and when it resets"; no accou
   assert.match((await old.readUsage()).reason, /사용량을 알려 주지 않습니다/);
   const broken = createClaudeAdapter({ query: () => ({ usage: async () => { throw new Error('not signed in'); }, close() {} }) });
   assert.deepEqual(await broken.readUsage(), { available: false, reason: '사용량을 확인하지 못했습니다.', plan: null, windows: [] });
+});
+
+test('a message sent while an idle Claude Code is still on its way out waits for it, then gets its own answer', async () => {
+  const t = open(async function* (options, text) { yield say(text); yield ok; }, { idleMs: 10, exitMs: 40 });
+  await t.session.send('하나');
+  await until(() => t.seen.leaving === 1); // told to go, not gone yet
+  await t.session.send('둘');
+  assert.equal(t.events.at(-1).status, 'completed', 'the old one exiting does not fail the new turn');
+  assert.equal(t.events.at(-2).text, '둘');
+  assert.equal(t.seen.calls.length, 2);
+  await until(() => t.seen.exited === 2); // the new one is let go when idle as well
+  await t.session.stop();
+});
+
+test('a message stopped before it reached Claude Code is never delivered', async () => {
+  const t = open(async function* (options, text) { yield say(text); yield ok; });
+  await t.session.prepare();
+  const turn = t.session.send('취소될 말');
+  await t.session.interrupt();
+  await turn;
+  assert.equal(t.events.at(-1).status, 'interrupted');
+  await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(t.seen.received, [], 'Claude never saw it');
+  await t.session.send('다음 말');
+  assert.deepEqual(t.seen.received, ['다음 말']);
+  assert.equal(t.seen.calls.length, 1, 'nothing was running, so the same Claude Code carries on');
+  assert.equal(t.events.at(-1).status, 'completed');
+  await t.session.stop();
+});
+
+test('between turns nobody can be asked, so a request for approval is refused at once', async () => {
+  const t = open(async function* (options, text) { yield say(text); yield ok; });
+  await t.session.send('하나');
+  const before = t.events.length;
+  const answer = await t.seen.calls[0].canUseTool('Bash', { command: 'dir' }, { signal: new AbortController().signal });
+  assert.equal(answer.behavior, 'deny');
+  assert.equal(t.events.length, before, 'no card is made that nobody would see');
+  await t.session.stop();
+});
+
+test('what a Claude Code on its way out still says is not taken for the new turn\'s answer', async () => {
+  const t = open(async function* (options, text) { yield say(text); yield ok; }, { idleMs: 10, exitMs: 40, lastWords: '늦은 말' });
+  await t.session.send('하나');
+  await until(() => t.seen.leaving === 1);
+  await t.session.send('둘');
+  assert.deepEqual(t.events.filter((e) => e.type === 'message').map((e) => e.text), ['하나', '둘']);
+  await t.session.stop();
+});
+
+test('a conversation learned while getting ready is told to the room when the turn starts', async () => {
+  const t = open(async function* (options, text) { yield say(text); yield ok; }, { earlyInit: true });
+  await t.session.prepare();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual(t.events, [], 'the room is not listening yet');
+  await t.session.send('하나');
+  assert.deepEqual(t.types(), ['session', 'message', 'done']);
+  assert.equal(t.events[0].resumeId, 'session-1');
+  await t.session.send('둘');
+  assert.equal(t.types().filter((x) => x === 'session').length, 1, 'told once');
+  await t.session.stop();
 });

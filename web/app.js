@@ -27,9 +27,19 @@ const ICONS = {
   close: '<path d="m6 6 12 12M18 6 6 18"/>',
   back: '<path d="m14 6-6 6 6 6"/>',
   down: '<path d="m6 9 6 6 6-6"/>',
+  camera: '<path d="M4 8h3l1.5-2h7L17 8h3v11H4z"/><circle cx="12" cy="13" r="3.2"/>',
 };
 const icon = (name, size = 20) => h('span', { style: 'display:grid', html: `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[name]}</svg>` });
 
+// The pictures AIs wear until the user gives them one: white on the AI's own colour, drawn for this program.
+// Each borrows a mood (a warm sun, a six-sided badge, twins, flight) and none is anyone's logo.
+const FACES = {
+  claude: '<circle cx="20" cy="20" r="6" class="solid"/><path stroke-width="3" d="M30.5 20h5M9.5 20h-5M20 30.5v5M20 9.5v-5M27.4 27.4l2.5 2.5M12.6 27.4l-2.5 2.5M12.6 12.6l-2.5-2.5M27.4 12.6l2.5-2.5"/>',
+  codex: '<path d="M20 6.5 31.7 13.25v13.5L20 33.5 8.3 26.75v-13.5z"/><path d="m14.5 16 4.5 4-4.5 4M21.5 24.5h5"/>',
+  gemini: '<circle cx="15.5" cy="20" r="7.5"/><circle cx="24.5" cy="20" r="7.5"/>',
+  copilot: '<path d="M7.5 19.5 32 8.5l-8 23-5-9.5z"/><path d="M19 22 32 8.5"/>',
+  fake: '<rect x="10.5" y="14.5" width="6" height="6" rx="1.5" class="solid"/><rect x="23.5" y="14.5" width="6" height="6" rx="1.5" class="solid"/><path d="M14 27.5h12"/>',
+};
 const LOOKS = { claude: ['#E36F3D', 'Cl'], codex: ['#12A583', 'Cx'], gemini: ['#4C7DF0', 'Ge'], copilot: ['#8B5CF6', 'Cp'], fake: ['#E2508E', '봇'] };
 const SPARE = ['#C98A00', '#0E8FB8', '#B0489A', '#5B7A2E'];
 function look(id) {
@@ -86,6 +96,37 @@ function toast(text, kind = '') {
   setTimeout(() => el.remove(), kind === 'error' ? 5000 : 2600);
 }
 const guard = (fn) => async (...args) => { try { return await fn(...args); } catch (e) { toast(e.message, 'error'); } };
+
+// Theme changes leave the draft, scroll position and open approval forms untouched.
+const themeSwitch = $('#theme-switch');
+let savedTheme = document.documentElement.dataset.theme;
+let writingTheme = false;
+function showTheme(theme) {
+  document.documentElement.dataset.theme = theme;
+  for (const radio of themeSwitch.elements) radio.checked = radio.value === theme;
+}
+function syncTheme(theme) {
+  savedTheme = theme ?? 'system';
+  if (!writingTheme) showTheme(savedTheme);
+}
+showTheme(savedTheme);
+themeSwitch.addEventListener('change', async (event) => {
+  showTheme(event.target.value);
+  if (writingTheme) return;
+  writingTheme = true;
+  try {
+    // Keyboard navigation can move through all three choices before a save completes.
+    while (savedTheme !== document.documentElement.dataset.theme) {
+      const theme = document.documentElement.dataset.theme;
+      await api('PATCH', '/api/theme', { theme });
+      savedTheme = theme;
+    }
+  } catch {
+    showTheme(savedTheme);
+    toast('테마를 저장하지 못했습니다. 모여톡을 다시 열고 시도해 주세요.', 'error');
+  } finally { writingTheme = false; }
+});
+
 const timeOf = (ms) => new Date(ms).toLocaleTimeString('ko-KR', { hour: 'numeric', minute: '2-digit' });
 const dayOf = (ms) => new Date(ms).toLocaleDateString('ko-KR', { year: 'numeric', month: 'long', day: 'numeric', weekday: 'long' });
 const sameDay = (a, b) => new Date(a).toDateString() === new Date(b).toDateString();
@@ -102,6 +143,7 @@ const state = {
   setup: null, // the "get your AIs ready" screen: null = show it only while no AI is ready, true = shown, false = put away
   moreAi: false, // whether the optional AIs are unfolded on that screen
   usage: {}, // agent id -> how much of its plan is used, as the server last read it
+  avatars: {}, // agent id -> the picture the user chose for it (a data: address); none means its drawn face
   models: {}, // agent id -> the models it offers, or 'loading'; fetched the first time a room's settings are opened
 };
 const agentOf = (id) => state.agents.find((a) => a.id === id);
@@ -109,9 +151,62 @@ const agentName = (id) => (id === 'user' ? '나' : agentOf(id)?.name ?? id);
 const room = () => state.rooms.find((r) => r.id === state.current);
 const memberNames = (r) => r.members.map(agentName);
 
-function avatar(id, { size = '', status = '' } = {}) {
-  const [color, initials] = look(id);
-  return h('span', { class: `avatar ${size}`, style: `--c:${color}`, dataset: status ? { status } : {}, title: agentName(id) }, initials);
+/** What is inside an AI's profile square: the picture the user chose, else its drawn picture, else two letters. */
+function face(id) {
+  const photo = state.avatars[id];
+  if (photo) return h('img', { src: photo, alt: '' });
+  if (FACES[id]) return h('span', { class: 'face', html: `<svg viewBox="0 0 40 40" aria-hidden="true">${FACES[id]}</svg>` });
+  return look(id)[1];
+}
+function avatar(id, { size = '', status = '', off = false } = {}) {
+  return h('span', { class: `avatar ${size} ${off ? 'off' : ''}`, style: `--c:${look(id)[0]}`, dataset: { agent: id, ...(status ? { status } : {}) }, title: agentName(id) }, face(id));
+}
+/** A picture was changed or removed: every profile square on screen is redrawn in place, so nothing being typed is lost. */
+function showAvatars(avatars) {
+  state.avatars = avatars ?? {};
+  for (const el of document.querySelectorAll('.avatar[data-agent]')) fill(el, face(el.dataset.agent));
+}
+/** Cuts the middle square out of a picture file and shrinks it, so what is stored is small and always the same shape. */
+async function squarePicture(file) {
+  if (!/^image\/(png|jpeg|webp)$/.test(file.type)) throw new Error('PNG, JPG, WebP 그림을 골라 주세요.');
+  if (file.size > 30 * 1024 * 1024) throw new Error('그림 파일이 너무 큽니다. 30MB보다 작은 그림을 골라 주세요.');
+  let bitmap;
+  try { bitmap = await createImageBitmap(file); } catch { throw new Error('이 파일은 그림으로 열 수 없습니다. 다른 그림을 골라 주세요.'); }
+  const side = Math.min(bitmap.width, bitmap.height);
+  const canvas = Object.assign(document.createElement('canvas'), { width: 256, height: 256 });
+  canvas.getContext('2d').drawImage(bitmap, (bitmap.width - side) / 2, (bitmap.height - side) / 2, side, side, 0, 0, 256, 256);
+  bitmap.close?.();
+  // WebP keeps transparency and stays small; a browser that cannot write it falls back to PNG, then JPEG.
+  for (const [type, quality] of [['image/webp', 0.9], ['image/png'], ['image/jpeg', 0.85]]) {
+    const data = canvas.toDataURL(type, quality);
+    if (data.startsWith(`data:${type};`) && data.length < 330_000) return data;
+  }
+  throw new Error('그림을 줄이지 못했습니다. 다른 그림을 골라 주세요.');
+}
+function openPhoto(id) {
+  modal((close) => {
+    const error = h('div', { class: 'form-error', role: 'alert' });
+    const picker = h('input', { type: 'file', accept: 'image/png,image/jpeg,image/webp', hidden: true });
+    const choose = h('button', { class: 'btn btn-primary', type: 'button', onclick: () => picker.click() }, '사진 고르기');
+    const reset = h('button', { class: 'btn btn-line', type: 'button' }, '기본 그림으로');
+    const busy = (on) => { choose.disabled = reset.disabled = on; };
+    const run = async (work) => {
+      error.textContent = '';
+      busy(true);
+      try { showAvatars((await work()).avatars); reset.hidden = !state.avatars[id]; } catch (e) { error.textContent = e.message; } finally { busy(false); }
+    };
+    picker.addEventListener('change', () => {
+      const file = picker.files[0];
+      picker.value = ''; // so choosing the same file again still counts as a change
+      if (file) run(async () => api('PUT', `/api/agents/${id}/avatar`, { image: await squarePicture(file) }));
+    });
+    reset.addEventListener('click', () => run(() => api('DELETE', `/api/agents/${id}/avatar`)));
+    reset.hidden = !state.avatars[id];
+    return h('div', { class: 'modal modal-narrow', role: 'dialog', 'aria-modal': 'true', 'aria-label': `${agentName(id)} 프로필 사진` },
+      h('div', { class: 'modal-head' }, h('h3', {}, `${agentName(id)} 프로필 사진`), h('p', {}, '고른 그림의 가운데를 정사각형으로 잘라 씁니다. 그림은 이 PC에만 저장되고, 모든 대화방에 똑같이 보입니다.')),
+      h('div', { class: 'photo-preview' }, avatar(id, { size: 'huge' }), error, picker),
+      h('div', { class: 'modal-foot' }, reset, h('span', { style: 'flex:1' }), h('button', { class: 'btn btn-line', type: 'button', onclick: close }, '닫기'), choose));
+  });
 }
 function cluster(r) {
   const ids = r.members.slice(0, 4);
@@ -353,7 +448,7 @@ function setupCard(a) {
   }
   return h('section', { class: 'setup-card', style: `--c:${look(a.id)[0]}`, dataset: { step } },
     h('div', { class: 'setup-top' },
-      h('span', { class: `avatar ${step === 'ready' ? '' : 'off'}`, style: `--c:${look(a.id)[0]}` }, look(a.id)[1]),
+      avatar(a.id, { off: step !== 'ready' }),
       h('h3', {}, a.name),
       h('span', { class: 'pill' }, STEP_PILL[step])),
     h('ol', { class: 'steps', 'aria-label': `${a.name} 준비 단계` }, STEPS.map(([key, label], i) =>
@@ -510,7 +605,7 @@ function messageNode(m, i, old) {
   return h('div', { class: `msg ${mine ? 'mine' : ''} ${first ? 'first' : ''} ${last ? 'last' : ''}`, dataset: { seq: m.seq } },
     mine ? null : avatar(m.sender),
     h('div', { class: 'msg-body' },
-      mine ? null : h('div', { class: 'msg-name', style: `color:${look(m.sender)[0]}` }, agentName(m.sender)),
+      mine ? null : h('div', { class: 'msg-name', style: `--c:${look(m.sender)[0]}` }, agentName(m.sender)),
       h('div', { class: 'msg-row' }, content, h('span', { class: 'msg-time' }, timeOf(m.createdAt))),
       m.status === 'interrupted' ? h('div', { class: 'bubble-note' }, '중간에 멈췄습니다') : null));
 }
@@ -654,11 +749,20 @@ const openRoom = guard(async (id) => {
 
 // ---------- composer ----------
 let mention = null; // { start, items, index }
+const warmed = new Map(); // room id -> when its AIs were last told to start up
+/** Typing means a message is coming: the room's AIs start up meanwhile, so the answer does not wait for that. */
+function warmUp() {
+  const id = state.current;
+  if (!id || Date.now() - (warmed.get(id) ?? 0) < 60_000) return;
+  warmed.set(id, Date.now());
+  api('POST', `/api/rooms/${id}/warm`).catch(() => {}); // only a head start; the message works without it
+}
 function onInput(e) {
   const el = e.target;
   el.style.height = 'auto';
   el.style.height = `${Math.min(el.scrollHeight, 180)}px`;
   $('#send').disabled = !el.value.trim();
+  if (el.value.trim()) warmUp();
   const m = /(^|\s)@([^\s@]*)$/.exec(el.value.slice(0, el.selectionStart));
   const r = room();
   if (!m || !r) return closeMention();
@@ -672,7 +776,7 @@ function drawMention() {
   const menu = $('#mention-menu');
   menu.hidden = false;
   fill(menu, ...mention.items.map((x, i) => h('button', { type: 'button', role: 'option', 'aria-selected': String(i === mention.index), onmousedown: (e) => { e.preventDefault(); pickMention(i); } },
-    x.id ? avatar(x.id, { size: 'small' }) : h('span', { class: 'avatar small', style: '--c:var(--ink)' }, '모두'), x.name)));
+    x.id ? avatar(x.id, { size: 'small' }) : h('span', { class: 'avatar small', style: '--c:var(--mine)' }, '모두'), x.name)));
 }
 function closeMention() { mention = null; const menu = $('#mention-menu'); if (menu) menu.hidden = true; }
 function pickMention(i) {
@@ -728,14 +832,15 @@ function renderDrawer() {
     h('div', { class: 'drawer-head' }, h('h3', {}, '대화방 정보'), h('button', { class: 'icon-btn', type: 'button', 'aria-label': '닫기', onclick: () => { state.drawer = false; renderHead(); renderDrawer(); } }, icon('close'))),
     h('div', { class: 'section' },
       h('h4', {}, `멤버 ${r.members.length + 1}명`),
-      h('div', { class: 'person' }, h('span', { class: 'avatar', style: '--c:var(--ink)' }, '나'), h('div', { class: 'person-text' }, h('div', { class: 'person-name' }, '나'), h('div', { class: 'person-note' }, '방장'))),
-      r.members.flatMap((id) => [h('div', { class: 'person' }, avatar(id, { status: r.status[id] }),
+      h('div', { class: 'person' }, h('span', { class: 'avatar', style: '--c:var(--mine)' }, '나'), h('div', { class: 'person-text' }, h('div', { class: 'person-name' }, '나'), h('div', { class: 'person-note' }, '방장'))),
+      r.members.flatMap((id) => [h('div', { class: 'person' },
+        h('button', { class: 'avatar-btn', type: 'button', title: '프로필 사진 바꾸기', 'aria-label': `${agentName(id)} 프로필 사진 바꾸기`, onclick: () => openPhoto(id) }, avatar(id, { status: r.status[id] }), h('span', { class: 'avatar-edit' }, icon('camera', 11))),
         h('div', { class: 'person-text' }, h('div', { class: 'person-name' }, agentName(id)), h('div', { class: 'person-note' }, STATUS_TEXT[r.status[id]] ?? (agentOf(id)?.version ? `버전 ${agentOf(id).version}` : ''))),
         h('button', { class: 'btn btn-quiet btn-small', type: 'button', onclick: guard(() => api('DELETE', `/api/rooms/${r.id}/members/${id}`)) }, '내보내기')),
       modelPicker(r, id)])),
     others.length ? h('div', { class: 'section' },
       h('h4', {}, '초대할 수 있는 AI'),
-      others.map((a) => h('div', { class: 'person' }, h('span', { class: `avatar ${isReady(a) ? '' : 'off'}`, style: `--c:${look(a.id)[0]}` }, look(a.id)[1]),
+      others.map((a) => h('div', { class: 'person' }, avatar(a.id, { off: !isReady(a) }),
         h('div', { class: 'person-text' }, h('div', { class: 'person-name' }, a.name), h('div', { class: 'person-note' }, agentNote(a))),
         isReady(a) ? h('button', { class: 'btn btn-line btn-small', type: 'button', onclick: guard(() => api('POST', `/api/rooms/${r.id}/members`, { agentId: a.id })) }, '초대') : h('button', { class: 'btn btn-quiet btn-small', type: 'button', onclick: openSetup }, a.installed ? '로그인 안내' : '설치 안내')))) : null,
     h('div', { class: 'section' },
@@ -802,7 +907,7 @@ function openNewRoom() {
       h('div', { class: 'field' }, h('span', {}, '초대할 AI'),
         h('div', { class: 'pick-grid' }, state.agents.map((a) => h('label', { class: `pick ${isReady(a) ? '' : 'off'}` },
           h('input', { type: 'checkbox', name: 'member', value: a.id, disabled: !isReady(a), checked: isReady(a) && a.kind !== 'cli' && a.kind !== 'fake' }),
-          h('span', { class: `avatar ${isReady(a) ? '' : 'off'}`, style: `--c:${look(a.id)[0]}` }, look(a.id)[1]),
+          avatar(a.id, { off: !isReady(a) }),
           h('span', { style: 'min-width:0' }, h('div', { class: 'person-name' }, a.name), h('div', { class: 'person-note' }, agentNote(a))),
           isReady(a) ? h('span', { class: 'check' }) : h('button', { class: 'btn btn-line btn-small', style: 'margin-left:auto', type: 'button', onclick: () => { close(); openSetup(); } }, a.installed ? '로그인 안내' : '설치 안내'))))),
       h('label', { class: 'field' }, h('span', {}, '대화방 이름'), name),
@@ -828,6 +933,8 @@ function upsertRoom(r) {
 }
 async function loadState() {
   const data = await api('GET', '/api/state');
+  syncTheme(data.theme);
+  state.avatars = data.avatars ?? {};
   state.agents = data.agents;
   state.rooms = data.rooms;
   api('GET', '/api/usage').then(({ usage }) => { state.usage = usage ?? {}; renderRooms(); if (!state.current && state.setup) renderMain(); }, () => {});
@@ -846,6 +953,8 @@ function connect() {
   };
   es.onerror = () => { if (++failures === 4) toast('모여톡과 연결이 끊겼습니다. 프로그램을 다시 실행해 주세요.', 'error'); };
   const on = (type, fn) => es.addEventListener(type, (e) => fn(JSON.parse(e.data)));
+  on('theme', ({ theme }) => syncTheme(theme));
+  on('avatars', ({ avatars }) => showAvatars(avatars));
   // Looking for the AIs again may have changed what they can offer (one was just signed in), so their model lists are asked for afresh.
   on('agents', ({ agents }) => { state.agents = agents; state.models = {}; renderRooms(); if (!state.current) renderMain(); else renderDrawer(); });
   on('usage', ({ usage }) => { state.usage = usage ?? {}; renderRooms(); if (!state.current && state.setup) renderMain(); });

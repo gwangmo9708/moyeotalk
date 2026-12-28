@@ -43,6 +43,24 @@ function describe(item) {
   }
 }
 
+// An empty mcp_servers table merges with inherited settings. Override only servers
+// whose effective configuration comes from the user's own file, never project/managed entries.
+function personalMcpOverrides(result) {
+  const {config,origins} = result ?? {};
+  const overrides = {};
+  const sources = Object.entries(origins ?? {});
+  for (const name of Object.keys(config?.mcp_servers ?? {})) {
+    if (!/^[a-zA-Z0-9_-]+$/.test(name)) continue;
+    const prefix = 'mcp_servers.'+name+'.';
+    const fields = sources.filter(([key])=>key.startsWith(prefix));
+    if (fields.some(([key])=>key===prefix+'command' || key===prefix+'url') &&
+        fields.every(([,source])=>source?.name?.type==='user')) {
+      overrides[prefix+'enabled'] = false;
+    }
+  }
+  return overrides;
+}
+
 // One transport per member. Provider request IDs are scoped to the connection,
 // while room cards use UUIDs and cannot be replayed after a reconnect.
 class CodexSession {
@@ -73,6 +91,15 @@ class CodexSession {
   watchIdle() {
     const turn = this.turn;
     clearTimeout(this.idleTimer);
+    if (!(this.runtime.idleMs > 0)) return;
+    if (!turn && this.child && !this.stopped) {
+      const child = this.child;
+      this.idleTimer = setTimeout(()=>{
+        if (!this.turn && this.child === child) this.disconnect();
+      },this.runtime.idleMs);
+      this.idleTimer.unref();
+      return;
+    }
     if (!turn?.id || turn.cancelling || this.cards.size) return;
     this.idleTimer = setTimeout(()=>{
       if (this.turn === turn && !turn.cancelling && !this.cards.size)
@@ -82,7 +109,7 @@ class CodexSession {
   }
 
   warnMalformed() {
-    if (!this.turn || this.turn.warned) return;
+    if (this.preparing || !this.turn || this.turn.warned) return;
     this.turn.warned = true;
     this.emit({type:'error',fatal:false,message:'Codex 응답의 일부를 읽지 못했습니다. 다음 응답을 기다립니다.'});
   }
@@ -103,16 +130,19 @@ class CodexSession {
   }
 
   disconnect(error = Error('Codex 연결이 종료되었습니다.')) {
+    clearTimeout(this.idleTimer);
     const child = this.child;
     this.child = null;
+    this.openedThread = null;
     for (const job of this.pending.values()) job.reject(error);
     this.pending.clear();
     if (child) this.closing = terminateTree(child).finally(()=>{
-      child.stdin.destroy();
-      child.stdout.destroy();
-      child.stderr.destroy();
-    });
-    if (this.turn) this.finish(this.turn.cancelling ? 'interrupted' : 'failed', error.message);
+      child.stdin?.destroy();
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+    }).catch(()=>{}); // Cleanup is best effort even if spawn failed before creating all pipes.
+    if (this.turn && (!this.preparing || this.turn.cancelling))
+      this.finish(this.turn.cancelling ? 'interrupted' : 'failed', error.message);
     return this.closing;
   }
 
@@ -133,7 +163,10 @@ class CodexSession {
   async initialize() {
     const {cwd} = this.opts;
     const file = this.runtime.executable ?? findExecutable('codex');
-    const spec = launchSpec(file,['app-server','--listen','stdio://']);
+    const args = ['app-server','--listen','stdio://'];
+    // Room processes only: skip lifecycle hooks and plugin startup without editing Codex settings.
+    if (this.opts.permissionMode) args.push('--disable','hooks','--disable','plugins');
+    const spec = launchSpec(file,args);
     const child = this.runtime.spawn(spec.command,spec.args,{
       cwd, windowsHide:true, shell:false, stdio:['pipe','pipe','pipe'],
     });
@@ -171,6 +204,10 @@ class CodexSession {
     const {cwd,permissionMode,instructions,model} = this.opts;
     const child = await this.initialize();
     if (this.child !== child) return;
+    // Use the same project context as the thread. Never forward or log the raw config.
+    const mcp = await this.rpc('config/read',{cwd,includeLayers:false},1500)
+      .then(personalMcpOverrides,()=>({}));
+    if (this.child !== child) return;
     const automatic = permissionMode === 'auto';
     const result = await this.rpc(this.thread ? 'thread/resume' : 'thread/start',{
       threadId:this.thread || undefined, cwd, developerInstructions:instructions || undefined, model:model || undefined,
@@ -178,6 +215,7 @@ class CodexSession {
       approvalPolicy:permissionMode === 'readonly' ? 'untrusted' : 'on-request',
       approvalsReviewer:'user',
       config:{
+        ...mcp,
         'sandbox_workspace_write.network_access':false,
         'sandbox_workspace_write.writable_roots':[],
         'sandbox_workspace_write.exclude_tmpdir_env_var':true,
@@ -188,8 +226,29 @@ class CodexSession {
     if (this.child !== child) return;
     if (!result?.thread?.id || (this.thread && result.thread.id !== this.thread))
       throw Error('Codex 스레드를 확인하지 못했습니다.');
-    this.thread = result.thread.id;
-    this.emit({type:'session',resumeId:this.thread});
+    // A new thread may have no persisted rollout before its first real input.
+    // The hub also installs its event listener only when this member gets a turn.
+    this.openedThread = result.thread.id;
+  }
+
+  prepare() {
+    if (this.preparing) return this.preparing;
+    if (this.stopped || this.turn || this.child || !['readonly','ask','auto'].includes(this.opts.permissionMode))
+      return Promise.resolve();
+    this.preparing = this.warm().finally(()=>{ this.preparing = null; });
+    return this.preparing;
+  }
+
+  async warm() {
+    try {
+      if (this.closing) await this.closing;
+      if (this.stopped) return;
+      await this.connect();
+      if (!this.turn) this.watchIdle();
+    } catch {
+      // A send waiting on this speculative start gets its own normal connection attempt.
+      await this.disconnect();
+    }
   }
 
   async send(text) {
@@ -197,8 +256,13 @@ class CodexSession {
       return this.emit({type:'done',status:'failed',error:'세션을 사용할 수 없습니다.'});
     if (!['readonly','ask','auto'].includes(this.opts.permissionMode))
       return this.emit({type:'done',status:'failed',error:'알 수 없는 권한 설정입니다.'});
+    clearTimeout(this.idleTimer);
     const turn = this.turn = Promise.withResolvers();
     try {
+      if (this.preparing) {
+        await this.preparing;
+        if (this.turn !== turn) return;
+      }
       if (this.closing) {
         await this.closing;
         if (this.turn !== turn) return;
@@ -206,6 +270,12 @@ class CodexSession {
       }
       if (!this.child) await this.connect();
       if (this.turn !== turn) return;
+      if (this.openedThread) {
+        this.thread = this.openedThread;
+        this.openedThread = null;
+        this.emit({type:'session',resumeId:this.thread});
+        if (this.turn !== turn) return;
+      }
       const result = await this.rpc('turn/start',{
         threadId:this.thread,input:[{type:'text',text}],
         model:this.opts.model || undefined, effort:this.opts.effort || undefined,
@@ -227,6 +297,7 @@ class CodexSession {
     this.turn = null;
     for (const id of this.cards.keys()) this.discard(id);
     this.items.clear();
+    this.watchIdle();
     this.emit(status === 'failed' ? {type:'done',status,error:error || 'Codex 작업 실패'} : {type:'done',status});
     turn.resolve();
   }
@@ -240,7 +311,7 @@ class CodexSession {
       else rpc.resolve(result);
       return;
     }
-    const turn = this.turn;
+    const turn = this.preparing ? null : this.turn;
     const incomingTurn = p.turnId ?? p.turn?.id;
     const stale = !turn || (p.threadId && p.threadId !== this.thread) ||
       (turn.id && incomingTurn && incomingTurn !== turn.id);
@@ -383,6 +454,7 @@ class CodexSession {
     this.stopped = true;
     await this.interrupt();
     await this.disconnect();
+    await this.preparing;
   }
 }
 

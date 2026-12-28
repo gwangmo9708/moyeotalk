@@ -1,7 +1,8 @@
 <!doctype html>
-<html lang="ko">
+<html lang="ko" data-theme="system">
 <head>
   <meta charset="utf-8">
+  <meta name="color-scheme" content="light dark">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>모여톡</title>
   <link rel="icon" href="/icon.svg" type="image/svg+xml">
@@ -20,6 +21,20 @@
         <div id="agent-summary" class="agent-summary"></div>
         <button id="setup-open" class="btn btn-quiet btn-small" type="button" title="AI 설치와 로그인 상태를 확인하고, 준비하는 방법을 봅니다">AI 준비</button>
       </footer>
+      <fieldset id="theme-switch" class="theme-switch" aria-label="화면 테마">
+        <label title="Windows 또는 브라우저의 화면 설정 따르기">
+          <input type="radio" name="theme" value="system" checked>
+          <span><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M12 17v4m-4 0h8"/></svg>시스템</span>
+        </label>
+        <label title="항상 밝게">
+          <input type="radio" name="theme" value="light">
+          <span><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></svg>라이트</span>
+        </label>
+        <label title="항상 어둡게">
+          <input type="radio" name="theme" value="dark">
+          <span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20.8 14A9 9 0 0 1 10 3.2 9 9 0 1 0 20.8 14Z"/></svg>다크</span>
+        </label>
+      </fieldset>
     </aside>
 
     <main id="main" class="main"></main>
